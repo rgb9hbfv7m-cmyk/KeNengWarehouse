@@ -34,6 +34,48 @@ jobs:
           Expand-Archive -LiteralPath 'source_bundle.zip' -DestinationPath '_build_src' -Force
           if (!(Test-Path '_build_src/KeNengWarehouse/warehouse_build.spec')) { throw 'Source archive is incomplete.' }
 
+      - name: Apply Windows SQLite cleanup and correct stale tests
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+
+          root = Path("_build_src/KeNengWarehouse")
+          db_path = root / "db.py"
+          db = db_path.read_text(encoding="utf-8")
+          old_connect = "sqlite3.connect(self.db_path, timeout=15)"
+          new_connect = "sqlite3.connect(self.db_path, timeout=15, factory=_ClosingSQLiteConnection)"
+          class_marker = 'SCHEMA = """'
+          closing_class = (
+              "class _ClosingSQLiteConnection(sqlite3.Connection):\n"
+              "    def __exit__(self, exc_type, exc_value, traceback):\n"
+              "        try:\n"
+              "            return super().__exit__(exc_type, exc_value, traceback)\n"
+              "        finally:\n"
+              "            self.close()\n\n\n"
+          )
+          if old_connect in db and "_ClosingSQLiteConnection" not in db:
+              db = db.replace(class_marker, closing_class + class_marker, 1)
+              db = db.replace(old_connect, new_connect, 1)
+          if "_ClosingSQLiteConnection" not in db or new_connect not in db:
+              raise SystemExit("Could not apply SQLite connection-close fix safely.")
+          db_path.write_text(db, encoding="utf-8")
+
+          packaging = root / "tests/test_brand_and_packaging.py"
+          text = packaging.read_text(encoding="utf-8")
+          text = text.replace('assert "README_PORTABLE.txt" in build_script',
+                              'assert "README.md" in build_script and "CHANGELOG.md" in build_script')
+          packaging.write_text(text, encoding="utf-8")
+
+          qr_test = root / "tests/test_qr_scan_api.py"
+          text = qr_test.read_text(encoding="utf-8")
+          text = text.replace('return SimpleNamespace(text="KN.XI.31.01.0037")',
+                              'return SimpleNamespace(text="KN.XI.31.01.01.0037")')
+          if 'return SimpleNamespace(text="KN.XI.31.01.01.0037")' not in text:
+              raise SystemExit("Could not correct the QR test fixture.")
+          qr_test.write_text(text, encoding="utf-8")
+          '@ | python -
+
       - name: Install runtime and build dependencies
         working-directory: _build_src/KeNengWarehouse
         run: |
@@ -54,7 +96,8 @@ jobs:
           $project = Join-Path $env:GITHUB_WORKSPACE '_build_src/KeNengWarehouse'
           $release = Join-Path $env:GITHUB_WORKSPACE 'release'
           $portable = Join-Path $release 'KeNengWarehouse_Portable'
-          New-Item -ItemType Directory -Force -Path $release, $portable, (Join-Path $portable 'data'), (Join-Path $portable 'logs') | Out-Null
+          $sourceStage = Join-Path $release 'KeNengWarehouse_Source'
+          New-Item -ItemType Directory -Force -Path $release, $portable, (Join-Path $portable 'data'), (Join-Path $portable 'logs'), $sourceStage | Out-Null
           Copy-Item (Join-Path $project 'build/dist/KeNengWarehouse/*') $portable -Recurse -Force
           Copy-Item (Join-Path $project 'README.md') (Join-Path $portable 'README_Usage.md') -Force
           Copy-Item (Join-Path $project 'CHANGELOG.md') (Join-Path $portable 'CHANGELOG.md') -Force
@@ -62,18 +105,24 @@ jobs:
           if (!(Test-Path (Join-Path $portable '_internal'))) { throw 'PyInstaller _internal directory missing.' }
           Copy-Item (Join-Path $portable 'KeNengWarehouse.exe') (Join-Path $release 'KeNengWarehouse.exe') -Force
           Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.1.6.zip') -Force
-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'source_bundle.zip') (Join-Path $release 'KeNengWarehouse_V3.1.6_Source.zip') -Force
+
+          Get-ChildItem -Path $project -Directory -Recurse -Force | Where-Object { $_.Name -in @('__pycache__', '.pytest_cache') } | Sort-Object FullName -Descending | Remove-Item -Recurse -Force
+          Get-ChildItem -Path $project -File -Recurse -Force -Filter '*.pyc' | Remove-Item -Force
+          if (Test-Path (Join-Path $project 'build')) { Remove-Item (Join-Path $project 'build') -Recurse -Force }
+          Get-ChildItem -Force $project | ForEach-Object { Copy-Item $_.FullName $sourceStage -Recurse -Force }
+          Compress-Archive -Path (Get-ChildItem -Force $sourceStage | ForEach-Object { $_.FullName }) -DestinationPath (Join-Path $release 'KeNengWarehouse_V3.1.6_Source.zip') -Force
 
       - name: Publish cleaned source files to repository
         shell: pwsh
         run: |
           $repo = $env:GITHUB_WORKSPACE
           $project = Join-Path $repo '_build_src/KeNengWarehouse'
-          $ignoreText = [Environment]::NewLine + '# Temporary release workflow files' + [Environment]::NewLine + '.bundle/' + [Environment]::NewLine + '_build_src/' + [Environment]::NewLine + 'source_bundle.zip' + [Environment]::NewLine
-          Add-Content -Path (Join-Path $repo '.gitignore') -Value $ignoreText
           $keep = @('.git', '.github', '_build_src', 'release', 'source_bundle.zip', '.bundle')
           Get-ChildItem -Force $repo | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Recurse -Force
           Get-ChildItem -Force $project | ForEach-Object { Copy-Item $_.FullName $repo -Recurse -Force }
+          $ignoreText = [Environment]::NewLine + '# Temporary release workflow files' + [Environment]::NewLine + '.bundle/' + [Environment]::NewLine + '_build_src/' + [Environment]::NewLine + 'source_bundle.zip' + [Environment]::NewLine
+          Add-Content -Path (Join-Path $repo '.gitignore') -Value $ignoreText
+          if (Test-Path (Join-Path $repo '.bundle')) { Remove-Item (Join-Path $repo '.bundle') -Recurse -Force }
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
@@ -91,7 +140,7 @@ jobs:
           body: |
             ## 科能仓库管理系统 V3.1.6
 
-            本次版本重点：手机端入库数量为 0 时可仅调整库位，不改变库存总量；电脑端日志类别记录为“库位调整”。
+            本次版本重点：手机端入库数量为 0 时可仅调整库位，不改变库存总量；电脑端日志类别记录为“库位调整”。本版本源码同时修复 SQLite 连接在 Windows 测试中未释放的问题，并校正两项过期测试断言。
 
             ### 下载说明
             - **KeNengWarehouse_Windows_Portable_V3.1.6.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
