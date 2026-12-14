@@ -1,0 +1,112 @@
+name: Windows release - KeNengWarehouse V3.1.6
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Reassemble and extract clean source
+        shell: pwsh
+        run: |
+          $parts = Get-ChildItem '.bundle' -Filter 'part-*.txt' | Sort-Object Name
+          if ($parts.Count -ne 7) { throw "Expected 7 source bundle parts; found $($parts.Count)." }
+          python -c "import base64,lzma,pathlib; p=sorted(pathlib.Path('.bundle').glob('part-*.txt')); s=''.join(x.read_text(encoding='ascii') for x in p); pathlib.Path('source_bundle.zip').write_bytes(lzma.decompress(base64.b64decode(s)))"
+          Expand-Archive -LiteralPath 'source_bundle.zip' -DestinationPath '_build_src' -Force
+          if (!(Test-Path '_build_src/KeNengWarehouse/warehouse_build.spec')) { throw 'Source archive is incomplete.' }
+
+      - name: Install runtime and build dependencies
+        working-directory: _build_src/KeNengWarehouse
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.10,<7" pytest
+
+      - name: Run automated tests
+        working-directory: _build_src/KeNengWarehouse
+        run: python -m pytest -q
+
+      - name: Build Windows executable
+        working-directory: _build_src/KeNengWarehouse
+        run: python -m PyInstaller --noconfirm --clean --distpath build/dist --workpath build/work warehouse_build.spec
+
+      - name: Package source, executable and portable ZIP
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:GITHUB_WORKSPACE '_build_src/KeNengWarehouse'
+          $release = Join-Path $env:GITHUB_WORKSPACE 'release'
+          $portable = Join-Path $release 'KeNengWarehouse_Portable'
+          New-Item -ItemType Directory -Force -Path $release, $portable, (Join-Path $portable 'data'), (Join-Path $portable 'logs') | Out-Null
+          Copy-Item (Join-Path $project 'build/dist/KeNengWarehouse/*') $portable -Recurse -Force
+          Copy-Item (Join-Path $project 'README.md') (Join-Path $portable 'README_Usage.md') -Force
+          Copy-Item (Join-Path $project 'CHANGELOG.md') (Join-Path $portable 'CHANGELOG.md') -Force
+          if (!(Test-Path (Join-Path $portable 'KeNengWarehouse.exe'))) { throw 'EXE missing from PyInstaller output.' }
+          if (!(Test-Path (Join-Path $portable '_internal'))) { throw 'PyInstaller _internal directory missing.' }
+          Copy-Item (Join-Path $portable 'KeNengWarehouse.exe') (Join-Path $release 'KeNengWarehouse.exe') -Force
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.1.6.zip') -Force
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'source_bundle.zip') (Join-Path $release 'KeNengWarehouse_V3.1.6_Source.zip') -Force
+
+      - name: Publish cleaned source files to repository
+        shell: pwsh
+        run: |
+          $repo = $env:GITHUB_WORKSPACE
+          $project = Join-Path $repo '_build_src/KeNengWarehouse'
+          $ignoreText = [Environment]::NewLine + '# Temporary release workflow files' + [Environment]::NewLine + '.bundle/' + [Environment]::NewLine + '_build_src/' + [Environment]::NewLine + 'source_bundle.zip' + [Environment]::NewLine
+          Add-Content -Path (Join-Path $repo '.gitignore') -Value $ignoreText
+          $keep = @('.git', '.github', '_build_src', 'release', 'source_bundle.zip', '.bundle')
+          Get-ChildItem -Force $repo | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Recurse -Force
+          Get-ChildItem -Force $project | ForEach-Object { Copy-Item $_.FullName $repo -Recurse -Force }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if (git status --porcelain) {
+            git commit -m 'Publish cleaned V3.1.6 source [skip ci]'
+            git push origin HEAD:main
+          }
+
+      - name: Create GitHub Release and upload all assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.1.6
+          target_commitish: main
+          name: 科能仓库管理系统 V3.1.6
+          body: |
+            ## 科能仓库管理系统 V3.1.6
+
+            本次版本重点：手机端入库数量为 0 时可仅调整库位，不改变库存总量；电脑端日志类别记录为“库位调整”。
+
+            ### 下载说明
+            - **KeNengWarehouse_Windows_Portable_V3.1.6.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
+            - **KeNengWarehouse.exe**：此版本采用 PyInstaller onedir，运行时必须与 ZIP 内的 _internal 文件夹配套，不能只下载 EXE 单独运行。
+            - **KeNengWarehouse_V3.1.6_Source.zip**：完整整理源码，含 README、CHANGELOG、构建脚本和测试。
+
+            ### 构建验证
+            本发行版由 GitHub Windows x64 Runner 使用 Python 3.12 构建，并在发布前执行自动化测试。
+          files: |
+            release/KeNengWarehouse_V3.1.6_Source.zip
+            release/KeNengWarehouse_Windows_Portable_V3.1.6.zip
+            release/KeNengWarehouse.exe
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
