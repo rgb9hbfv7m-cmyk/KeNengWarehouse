@@ -164,3 +164,12 @@ def test_scan_result_location_history_uses_standard_location_row_format():
     assert 'let history=d.location_history?.length?`<br>库位:${d.location_history.map(esc).join' not in HTML
     assert 'let history=d.location_history?.length?`<br>库位：${d.location_history.map(esc).join' in HTML
     assert '<span class="muted">历史库位：' not in HTML
+
+def test_scan_result_stock_locations_show_location_only():
+    start = HTML.index("function renderMaterial(d)")
+    end = HTML.index("function esc(s)", start)
+    body = HTML[start:end]
+    assert '<div class="stock-location">库位：${esc(x.location)}</div>' in body
+    assert "${x.quantity}" not in body
+    assert "总库存：<b>${d.total}</b>" in body
+    assert '<div class="stocklist">' in body
