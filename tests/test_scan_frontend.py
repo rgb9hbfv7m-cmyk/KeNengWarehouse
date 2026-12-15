@@ -159,3 +159,8 @@ def test_inbound_zero_quantity_is_presented_as_location_adjustment():
 def test_mobile_form_updates_quantity_minimum_for_outbound():
     assert "el('quantity').min=m==='入库'?'0':'0.000001'" in HTML
     assert "if(mode==='出库'&&qty<=0)" in HTML
+
+def test_scan_result_location_history_uses_standard_location_row_format():
+    assert 'let history=d.location_history?.length?`<br>库位:${d.location_history.map(esc).join' not in HTML
+    assert 'let history=d.location_history?.length?`<br>库位：${d.location_history.map(esc).join' in HTML
+    assert '<span class="muted">历史库位：' not in HTML

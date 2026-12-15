@@ -1,10 +1,15 @@
-name: Windows release - KeNengWarehouse V3.1.6
+name: Windows release - KeNengWarehouse V3.1.7
 
 on:
   push:
     branches: [main]
     paths:
       - '.github/workflows/windows-release.yml'
+      - 'templates/mobile.html'
+      - 'tests/test_scan_frontend.py'
+      - 'CHANGELOG.md'
+      - 'README.md'
+      - 'build_windows_release.bat'
   workflow_dispatch:
 
 permissions:
@@ -104,13 +109,13 @@ jobs:
           if (!(Test-Path (Join-Path $portable 'KeNengWarehouse.exe'))) { throw 'EXE missing from PyInstaller output.' }
           if (!(Test-Path (Join-Path $portable '_internal'))) { throw 'PyInstaller _internal directory missing.' }
           Copy-Item (Join-Path $portable 'KeNengWarehouse.exe') (Join-Path $release 'KeNengWarehouse.exe') -Force
-          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.1.6.zip') -Force
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.1.7.zip') -Force
 
           Get-ChildItem -Path $project -Directory -Recurse -Force | Where-Object { $_.Name -in @('__pycache__', '.pytest_cache') } | Sort-Object FullName -Descending | Remove-Item -Recurse -Force
           Get-ChildItem -Path $project -File -Recurse -Force -Filter '*.pyc' | Remove-Item -Force
           if (Test-Path (Join-Path $project 'build')) { Remove-Item (Join-Path $project 'build') -Recurse -Force }
           Get-ChildItem -Force $project | ForEach-Object { Copy-Item $_.FullName $sourceStage -Recurse -Force }
-          Compress-Archive -Path (Get-ChildItem -Force $sourceStage | ForEach-Object { $_.FullName }) -DestinationPath (Join-Path $release 'KeNengWarehouse_V3.1.6_Source.zip') -Force
+          Compress-Archive -Path (Get-ChildItem -Force $sourceStage | ForEach-Object { $_.FullName }) -DestinationPath (Join-Path $release 'KeNengWarehouse_V3.1.7_Source.zip') -Force
 
       - name: Publish cleaned source files to repository
         shell: pwsh
@@ -127,31 +132,31 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           if (git status --porcelain) {
-            git commit -m 'Publish cleaned V3.1.6 source [skip ci]'
+            git commit -m 'Publish cleaned V3.1.7 source [skip ci]'
             git push origin HEAD:main
           }
 
       - name: Create GitHub Release and upload all assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1.6
+          tag_name: v3.1.7
           target_commitish: main
-          name: 科能仓库管理系统 V3.1.6
+          name: 科能仓库管理系统 V3.1.7
           body: |
-            ## 科能仓库管理系统 V3.1.6
+            ## 科能仓库管理系统 V3.1.7
 
             本次版本重点：手机端入库数量为 0 时可仅调整库位，不改变库存总量；电脑端日志类别记录为“库位调整”。本版本源码同时修复 SQLite 连接在 Windows 测试中未释放的问题，并校正两项过期测试断言。
 
             ### 下载说明
-            - **KeNengWarehouse_Windows_Portable_V3.1.6.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
+            - **KeNengWarehouse_Windows_Portable_V3.1.7.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
             - **KeNengWarehouse.exe**：此版本采用 PyInstaller onedir，运行时必须与 ZIP 内的 _internal 文件夹配套，不能只下载 EXE 单独运行。
-            - **KeNengWarehouse_V3.1.6_Source.zip**：完整整理源码，含 README、CHANGELOG、构建脚本和测试。
+            - **KeNengWarehouse_V3.1.7_Source.zip**：完整整理源码，含 README、CHANGELOG、构建脚本和测试。
 
             ### 构建验证
             本发行版由 GitHub Windows x64 Runner 使用 Python 3.12 构建，并在发布前执行自动化测试。
           files: |
-            release/KeNengWarehouse_V3.1.6_Source.zip
-            release/KeNengWarehouse_Windows_Portable_V3.1.6.zip
+            release/KeNengWarehouse_V3.1.7_Source.zip
+            release/KeNengWarehouse_Windows_Portable_V3.1.7.zip
             release/KeNengWarehouse.exe
           fail_on_unmatched_files: true
           draft: false
