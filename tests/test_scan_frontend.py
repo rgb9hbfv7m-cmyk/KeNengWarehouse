@@ -82,9 +82,13 @@ def test_stop_camera_hides_panel_before_any_potential_camera_promise():
     assert "video.pause();video.srcObject=null;video.removeAttribute('src');video.load()" in body
     assert "await track.applyConstraints" not in body
 
-def test_scan_result_shows_material_summary_and_compact_layout():
-    assert "总库存：<b>${d.total}</b>" in HTML
-    assert "历史库位：" in HTML
+def test_scan_result_shows_material_summary_without_duplicate_history_row():
+    start = HTML.index("function renderMaterial(d)")
+    end = HTML.index("function esc(s)", start)
+    body = HTML[start:end]
+    assert "总库存：<b>${d.total}</b>" in body
+    assert "location_history" not in body
+    assert "${history}" not in body
     assert "body.scan-result-ready .result" in HTML
     assert "body.scan-result-ready .stocklist" in HTML
 
@@ -160,10 +164,13 @@ def test_mobile_form_updates_quantity_minimum_for_outbound():
     assert "el('quantity').min=m==='入库'?'0':'0.000001'" in HTML
     assert "if(mode==='出库'&&qty<=0)" in HTML
 
-def test_scan_result_location_history_uses_standard_location_row_format():
-    assert 'let history=d.location_history?.length?`<br>库位:${d.location_history.map(esc).join' not in HTML
-    assert 'let history=d.location_history?.length?`<br>库位：${d.location_history.map(esc).join' in HTML
-    assert '<span class="muted">历史库位：' not in HTML
+def test_scan_result_does_not_append_duplicate_location_history():
+    start = HTML.index("function renderMaterial(d)")
+    end = HTML.index("function esc(s)", start)
+    body = HTML[start:end]
+    assert "location_history" not in body
+    assert "${history}" not in body
+    assert "库位：${esc(x.location)}" in body
 
 def test_scan_result_stock_locations_show_location_only():
     start = HTML.index("function renderMaterial(d)")
