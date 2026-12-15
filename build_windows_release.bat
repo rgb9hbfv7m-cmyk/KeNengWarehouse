@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 chcp 437 >nul
 cd /d "%~dp0"
-title KeNeng Warehouse V3.1.8 - Windows Portable Build
+title KeNeng Warehouse V3.1.9 - Windows Portable Build
 
 rem Keep the console open when launched by double-click.
 if /i not "%~1"=="--run" (
@@ -13,11 +13,11 @@ if /i not "%~1"=="--run" (
 set "ROOT=%~dp0"
 set "LOG=%ROOT%build_windows_release.log"
 set "PRESERVED_DATA=%ROOT%build\preserved_data"
->"%LOG%" echo KeNeng Warehouse V3.1.8 Windows build log
+>"%LOG%" echo KeNeng Warehouse V3.1.9 Windows build log
 >>"%LOG%" echo Started: %date% %time%
 
 echo ======================================================
-echo   KeNeng Warehouse V3.1.8 - Desktop manager primary entry
+echo   KeNeng Warehouse V3.1.9 - Desktop manager primary entry
 echo ======================================================
 echo Project folder: %ROOT%
 echo Build log: %LOG%
@@ -99,16 +99,16 @@ if not exist "release\KeNengWarehouse_Portable\_internal" goto :failed
 if not exist "release\KeNengWarehouse_Portable\README_Usage.md" goto :failed
 
 echo [6/6] Creating portable ZIP...
-if exist "release\KeNengWarehouse_Windows_Portable_V3.1.8.zip" del /q "release\KeNengWarehouse_Windows_Portable_V3.1.8.zip"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path 'release\KeNengWarehouse_Portable\*' -DestinationPath 'release\KeNengWarehouse_Windows_Portable_V3.1.8.zip' -Force" >>"%LOG%" 2>&1
+if exist "release\KeNengWarehouse_Windows_Portable_V3.1.9.zip" del /q "release\KeNengWarehouse_Windows_Portable_V3.1.9.zip"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path 'release\KeNengWarehouse_Portable\*' -DestinationPath 'release\KeNengWarehouse_Windows_Portable_V3.1.9.zip' -Force" >>"%LOG%" 2>&1
 if errorlevel 1 goto :failed
-if not exist "release\KeNengWarehouse_Windows_Portable_V3.1.8.zip" goto :failed
+if not exist "release\KeNengWarehouse_Windows_Portable_V3.1.9.zip" goto :failed
 
 if exist "%PRESERVED_DATA%" rmdir /s /q "%PRESERVED_DATA%"
 echo.
 echo [SUCCESS] Build completed.
 echo EXE: %ROOT%release\KeNengWarehouse_Portable\KeNengWarehouse.exe
-echo ZIP: %ROOT%release\KeNengWarehouse_Windows_Portable_V3.1.8.zip
+echo ZIP: %ROOT%release\KeNengWarehouse_Windows_Portable_V3.1.9.zip
 echo Log: %LOG%
 echo.
 echo The final user does not need Python installed.
