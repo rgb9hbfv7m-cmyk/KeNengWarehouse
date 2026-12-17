@@ -153,15 +153,15 @@ def test_auto_stop_calls_same_handler_directly_not_synthetic_click():
 
 
 def test_inbound_zero_quantity_is_presented_as_location_adjustment():
-    assert 'min="0" step="any" placeholder="入库可填 0"' in HTML
-    assert "入库填 0 = 仅调整库位" in HTML
+    assert 'min="0" step="0.01" placeholder="入库可填 0.00"' in HTML
+    assert "入库填 0.00 = 仅调整库位" in HTML
     assert "const action=(mode==='入库'&&qty===0)?'库位调整':mode" in HTML
     assert "确认仅调整库位？库存数量不会改变。" in HTML
     assert "库存总量保持不变" in HTML
 
 
 def test_mobile_form_updates_quantity_minimum_for_outbound():
-    assert "el('quantity').min=m==='入库'?'0':'0.000001'" in HTML
+    assert "el('quantity').min=m==='入库'?'0':'0.01'" in HTML
     assert "if(mode==='出库'&&qty<=0)" in HTML
 
 def test_scan_result_does_not_append_duplicate_location_history():
@@ -180,3 +180,13 @@ def test_scan_result_stock_locations_show_location_only():
     assert "${x.quantity}" not in body
     assert "总库存：<b>${d.total}</b>" in body
     assert '<div class="stocklist">' in body
+
+def test_mobile_quantity_fields_and_summaries_use_two_decimal_precision():
+    assert 'step="0.01"' in HTML
+    assert "function formatQty(value)" in HTML
+    assert "minimumFractionDigits:2,maximumFractionDigits:2" in HTML
+    assert "formatQty(d.total)" in HTML
+    assert "formatQty(d.balance_before)" in HTML
+    assert "formatQty(d.balance_after)" in HTML
+    assert "fractionalDigits>2" in HTML
+    assert "Math.round(number*100)" in HTML

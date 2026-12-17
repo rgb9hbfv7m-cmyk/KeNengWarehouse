@@ -5,9 +5,8 @@ from time import perf_counter
 from urllib.parse import urlparse
 import sys
 import logging
-from math import isfinite
 from flask import Flask, jsonify, request, render_template
-from db import WarehouseDB, now_text, normalize_sku
+from db import WarehouseDB, now_text, normalize_sku, normalize_quantity
 from mobile_lookup import lookup_material_payload
 from app_paths import APP_HOME, DB_PATH, ensure_data_dirs
 
@@ -175,9 +174,9 @@ def movement():
     note = str(data.get("note", "")).strip()
     occurred_at = str(data.get("occurred_at", now_text())).strip()
     try:
-        qty = float(data.get("quantity", 0))
-        if not isfinite(qty) or qty < 0:
-            raise ValueError("数量必须为有限的非负数。")
+        qty = normalize_quantity(data.get("quantity", 0))
+        if qty < 0:
+            raise ValueError("数量必须为非负数。")
         if not sku or not location:
             raise ValueError("请填写物料号和库位。")
         if kind not in ("入库", "出库"):

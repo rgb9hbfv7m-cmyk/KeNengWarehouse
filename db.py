@@ -8,7 +8,50 @@ import sqlite3
 import unicodedata
 from pathlib import Path
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable
+
+
+QUANTITY_CENT = Decimal("0.01")
+ZERO_QUANTITY = Decimal("0.00")
+QUANTITY_SCHEMA_VERSION = 1
+
+
+def quantity_decimal(value: Any) -> Decimal:
+    """Parse a quantity exactly to cents; reject values needing more than 2 decimals."""
+    if isinstance(value, bool):
+        raise ValueError("数量必须是数字。")
+    try:
+        raw = Decimal(str(value).strip())
+    except (InvalidOperation, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("数量必须是数字。") from exc
+    if not raw.is_finite():
+        raise ValueError("数量必须为有限数值。")
+    try:
+        normalized = raw.quantize(QUANTITY_CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError("数量格式无效。") from exc
+    if normalized != raw:
+        raise ValueError("数量最多保留两位小数。")
+    return normalized
+
+
+def normalize_quantity(value: Any) -> float:
+    """Return a validated quantity with a 0.01 precision."""
+    return float(quantity_decimal(value))
+
+
+def sum_quantities(values: Iterable[Any]) -> float:
+    """Sum quantities exactly in Decimal and return a cent-precise float."""
+    return float(sum((quantity_decimal(value) for value in values), ZERO_QUANTITY))
+
+
+def _stored_quantity(value: Any) -> Decimal:
+    """Convert an already stored SQLite numeric value to a cent-precise Decimal."""
+    try:
+        return Decimal(str(value)).quantize(QUANTITY_CENT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("数据库中的库存数量格式无效。") from exc
 
 
 class _ClosingSQLiteConnection(sqlite3.Connection):
@@ -121,6 +164,23 @@ class WarehouseDB:
             if "specification_snapshot" not in movement_columns:
                 conn.execute("ALTER TABLE movements ADD COLUMN specification_snapshot TEXT NOT NULL DEFAULT ''")
 
+            # Normalize pre-existing stock and ledger quantities once, preserving
+            # the database while migrating historical values to hundredths.
+            schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if schema_version < QUANTITY_SCHEMA_VERSION:
+                conn.execute(
+                    "UPDATE stock_balances SET quantity=ROUND(quantity, 2) "
+                    "WHERE quantity != ROUND(quantity, 2)"
+                )
+                conn.execute(
+                    "UPDATE movements SET quantity=ROUND(quantity, 2), delta_qty=ROUND(delta_qty, 2), "
+                    "balance_before=ROUND(balance_before, 2), balance_after=ROUND(balance_after, 2) "
+                    "WHERE quantity != ROUND(quantity, 2) OR delta_qty != ROUND(delta_qty, 2) "
+                    "OR balance_before != ROUND(balance_before, 2) "
+                    "OR balance_after != ROUND(balance_after, 2)"
+                )
+                conn.execute(f"PRAGMA user_version = {QUANTITY_SCHEMA_VERSION}")
+
     def get_material(self, sku: str) -> dict[str, Any] | None:
         normalized = normalize_sku(sku)
         if not normalized:
@@ -185,7 +245,7 @@ class WarehouseDB:
                 "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
                 (actual_sku, str(location).strip()),
             ).fetchone()
-            return float(row[0]) if row else 0.0
+            return normalize_quantity(row[0]) if row else 0.0
 
     def record_movement(
         self,
@@ -199,15 +259,16 @@ class WarehouseDB:
         description: str | None = None,
         specification: str | None = None,
     ) -> tuple[float, float]:
-        """Record a normal IN/OUT movement. Returns (balance_before, balance_after)."""
+        """Record an IN/OUT movement using exact hundredth arithmetic."""
         sku, location = normalize_sku(sku), str(location or "").strip()
         description = str(description or "").strip()
         specification = str(specification or "").strip()
+        qty = quantity_decimal(quantity)
         if movement_type not in ("入库", "出库"):
             raise ValueError("普通出入库类型无效。")
         if not sku or not location:
             raise ValueError("物料号和库位不能为空。")
-        if quantity <= 0:
+        if qty <= ZERO_QUANTITY:
             raise ValueError("数量必须大于 0。")
         if not str(occurred_at or "").strip():
             raise ValueError("业务时间不能为空。")
@@ -223,9 +284,7 @@ class WarehouseDB:
                     "INSERT INTO materials(sku, description, specification, created_at, updated_at) VALUES(?,?,?,?,?)",
                     (sku, description, specification, stamp, stamp),
                 )
-                actual_sku = sku
-                desc = description
-                spec = specification
+                actual_sku, desc, spec = sku, description, specification
             else:
                 actual_sku = material["sku"]
                 desc = description or material["description"]
@@ -239,14 +298,14 @@ class WarehouseDB:
                 "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
                 (actual_sku, location),
             ).fetchone()
-            before = float(row[0]) if row else 0.0
-            delta = quantity if movement_type == "入库" else -quantity
-            after = round(before + delta, 6)
-            if after < -1e-9:
+            before_decimal = _stored_quantity(row[0]) if row else ZERO_QUANTITY
+            delta_decimal = qty if movement_type == "入库" else -qty
+            after_decimal = before_decimal + delta_decimal
+            if after_decimal < ZERO_QUANTITY:
                 raise ValueError(
-                    f"库位 {location} 库存不足：当前 {format_quantity(before)}，本次出库 {format_quantity(quantity)}。"
+                    f"库位 {location} 库存不足：当前 {format_quantity(before_decimal)}，本次出库 {format_quantity(qty)}。"
                 )
-            after = max(after, 0.0)
+            before, delta, after = float(before_decimal), float(delta_decimal), float(after_decimal)
             conn.execute(
                 "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
                 "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
@@ -256,7 +315,7 @@ class WarehouseDB:
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (actual_sku, desc, spec, movement_type, quantity, delta, before, after, location,
+                (actual_sku, desc, spec, movement_type, float(qty), delta, before, after, location,
                  str(occurred_at).strip(), str(operator or "").strip(), str(note or "").strip(), stamp),
             )
             return before, after
@@ -271,13 +330,7 @@ class WarehouseDB:
         description: str | None = None,
         specification: str | None = None,
     ) -> tuple[float, float]:
-        """Move all current stock for one material to a single location.
-
-        This is the mobile zero-quantity inbound operation: the quantity is
-        intentionally not changed, only the material's current location list is
-        replaced. Every move is written to the ledger as ``库位调整``.
-        Returns the total stock before and after the operation.
-        """
+        """Move all current stock for one material to a single location."""
         sku = normalize_sku(sku)
         location = str(location or "").strip()
         description = str(description or "").strip()
@@ -287,13 +340,11 @@ class WarehouseDB:
             raise ValueError("物料号和目标库位不能为空。")
         if not occurred_at:
             raise ValueError("业务时间不能为空。")
-
         stamp = now_text()
         with self.connect() as conn:
             material = _find_material_row(conn, sku)
             if material is None:
                 raise ValueError("数量为 0 时只能调整已有物料的库位，请先正常入库建立物料档案。")
-
             actual_sku = material["sku"]
             desc = description or material["description"]
             spec = material["specification"] if specification is None else specification
@@ -302,27 +353,27 @@ class WarehouseDB:
                     "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
                     (desc, spec, stamp, actual_sku),
                 )
-
             balances = conn.execute(
                 "SELECT location, quantity FROM stock_balances WHERE sku=? ORDER BY location",
                 (actual_sku,),
             ).fetchall()
-            total_before = round(sum(float(row["quantity"]) for row in balances), 6)
+            quantities = [_stored_quantity(row["quantity"]) for row in balances]
+            total_before_decimal = sum(quantities, ZERO_QUANTITY)
             destination_key = location.casefold()
-            destination_row = next(
-                (row for row in balances if str(row["location"]).casefold() == destination_key),
+            destination_index = next(
+                (index for index, row in enumerate(balances)
+                 if str(row["location"]).casefold() == destination_key),
                 None,
             )
-            destination_before = float(destination_row["quantity"]) if destination_row else 0.0
-            moved_total = round(total_before - destination_before, 6)
-
-            # Write source-side adjustment records before the destination record.
-            # This keeps the destination as the latest location hint for mobile lookup.
-            for row in balances:
+            destination_before_decimal = (
+                quantities[destination_index] if destination_index is not None else ZERO_QUANTITY
+            )
+            moved_total_decimal = total_before_decimal - destination_before_decimal
+            for row, old_quantity_decimal in zip(balances, quantities):
                 old_location = str(row["location"])
                 if old_location.casefold() == destination_key:
                     continue
-                old_quantity = float(row["quantity"])
+                old_quantity = float(old_quantity_decimal)
                 conn.execute(
                     "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                     "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -331,14 +382,14 @@ class WarehouseDB:
                      old_quantity, 0.0, old_location, occurred_at, str(operator or "").strip(),
                      f"手机端库位调整；原库位库存转移至 {location}。{str(note or '').strip()}".strip(), stamp),
                 )
-
-            # Replace all current-location rows with exactly one target row.
+            total_before = float(total_before_decimal)
+            destination_before = float(destination_before_decimal)
+            moved_total = float(moved_total_decimal)
             conn.execute("DELETE FROM stock_balances WHERE sku=?", (actual_sku,))
             conn.execute(
                 "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
                 (actual_sku, location, total_before, stamp),
             )
-
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -374,8 +425,6 @@ class WarehouseDB:
         Accept both legacy 4-tuples (sku, name, location, qty) and new 5-tuples
         (sku, name, specification, location, qty).
         """
-        from math import isfinite
-
         stamp = now_text()
         parsed: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
@@ -398,13 +447,13 @@ class WarehouseDB:
             specification = str(specification or "").strip()
             location = str(location or "").strip()
             try:
-                target_quantity = float(target_quantity)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("库存快照数量格式错误。") from exc
+                target_quantity = quantity_decimal(target_quantity)
+            except ValueError as exc:
+                raise ValueError(f"库存快照数量格式错误：{exc}") from exc
             if not sku or not description or not location:
                 raise ValueError("导入数据的物料号、物料名称、库位不能为空。")
-            if not isfinite(target_quantity) or target_quantity < 0:
-                raise ValueError("库存快照数量必须为有限的非负数。")
+            if target_quantity < ZERO_QUANTITY:
+                raise ValueError("库存快照数量必须为非负数。")
 
             # SKU matching is case-insensitive when a unique existing material
             # exists, so use the same key for grouping imported location rows.
@@ -420,7 +469,7 @@ class WarehouseDB:
                 "specification": specification,
                 "specification_provided": specification_provided,
                 "location": location,
-                "target_quantity": round(target_quantity, 6),
+                "target_quantity": float(target_quantity),
             }
             parsed.append(record)
             groups.setdefault(group_key, []).append(record)
@@ -468,8 +517,9 @@ class WarehouseDB:
                     old_location = old["location"]
                     if old_location in incoming_locations:
                         continue
-                    before = float(old["quantity"])
-                    if abs(before) > 1e-9:
+                    before_decimal = _stored_quantity(old["quantity"])
+                    before = float(before_decimal)
+                    if before_decimal != ZERO_QUANTITY:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                             "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -485,19 +535,21 @@ class WarehouseDB:
 
                 for record in records:
                     location = record["location"]
-                    after = record["target_quantity"]
+                    after_decimal = _stored_quantity(record["target_quantity"])
                     balance_row = conn.execute(
                         "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
                         (actual_sku, location),
                     ).fetchone()
-                    before = float(balance_row[0]) if balance_row else 0.0
-                    delta = round(after - before, 6)
+                    before_decimal = _stored_quantity(balance_row[0]) if balance_row else ZERO_QUANTITY
+                    after = float(after_decimal)
+                    before = float(before_decimal)
+                    delta = float(after_decimal - before_decimal)
                     conn.execute(
                         "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
                         "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
                         (actual_sku, location, after, stamp),
                     )
-                    if abs(delta) > 1e-9:
+                    if delta != 0.0:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                             "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -525,8 +577,6 @@ class WarehouseDB:
         Accept both legacy 4-tuples (sku, name, location, qty) and new 5-tuples
         (sku, name, specification, location, qty).
         """
-        from math import isfinite
-
         stamp = now_text()
         parsed: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
@@ -549,13 +599,13 @@ class WarehouseDB:
             specification = str(specification or "").strip()
             location = str(location or "").strip()
             try:
-                add_quantity = float(add_quantity)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("导入数量格式错误。") from exc
+                add_quantity = quantity_decimal(add_quantity)
+            except ValueError as exc:
+                raise ValueError(f"导入数量格式错误：{exc}") from exc
             if not sku or not description or not location:
                 raise ValueError("导入数据的物料号、物料名称、库位不能为空。")
-            if not isfinite(add_quantity) or add_quantity < 0:
-                raise ValueError("导入数量必须为有限的非负数。")
+            if add_quantity < ZERO_QUANTITY:
+                raise ValueError("导入数量必须为非负数。")
 
             group_key = sku.casefold()
             duplicate_key = (group_key, location.casefold())
@@ -570,7 +620,7 @@ class WarehouseDB:
                 "specification_provided": specification_provided,
                 "location": location,
                 "location_key": location.casefold(),
-                "add_quantity": round(add_quantity, 6),
+                "add_quantity": float(add_quantity),
             }
             parsed.append(record)
             groups.setdefault(group_key, []).append(record)
@@ -616,12 +666,12 @@ class WarehouseDB:
                 # Preserve balances for locations that remain in the new list.
                 # A case-only rename updates the displayed/current location name.
                 retained_keys: set[str] = set()
-                obsolete: list[tuple[str, float]] = []
+                obsolete: list[tuple[str, Decimal]] = []
                 for old in existing:
                     old_location = old["location"]
                     old_key = old_location.casefold()
                     target = target_by_key.get(old_key)
-                    old_qty = float(old["quantity"])
+                    old_qty = _stored_quantity(old["quantity"])
                     if target is None:
                         obsolete.append((old_location, old_qty))
                     else:
@@ -635,20 +685,21 @@ class WarehouseDB:
 
                 # Omitted old locations are a location move, not a stock issue.
                 # Move their combined on-hand balance to the first incoming row.
-                moved_total = round(sum(qty for _, qty in obsolete), 6)
+                moved_total_decimal = sum((qty for _, qty in obsolete), ZERO_QUANTITY)
+                moved_total = float(moved_total_decimal)
                 receiving_location = records[0]["location"]
                 for old_location, old_qty in obsolete:
                     conn.execute(
                         "DELETE FROM stock_balances WHERE sku=? AND location=?",
                         (actual_sku, old_location),
                     )
-                    if abs(old_qty) > 1e-9:
+                    if old_qty != ZERO_QUANTITY:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                             "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "库位调整", abs(old_qty), -old_qty,
-                             old_qty, 0.0, old_location, stamp, operator,
+                            (actual_sku, description, specification, "库位调整", float(abs(old_qty)), float(-old_qty),
+                             float(old_qty), 0.0, old_location, stamp, operator,
                              f"{note}；原库位库存转移至 {receiving_location}", stamp),
                         )
 
@@ -657,8 +708,10 @@ class WarehouseDB:
                         "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
                         (actual_sku, receiving_location),
                     ).fetchone()
-                    before_move = float(dest_row[0]) if dest_row else 0.0
-                    after_move = round(before_move + moved_total, 6)
+                    before_move_decimal = _stored_quantity(dest_row[0]) if dest_row else ZERO_QUANTITY
+                    after_move_decimal = before_move_decimal + moved_total_decimal
+                    before_move = float(before_move_decimal)
+                    after_move = float(after_move_decimal)
                     conn.execute(
                         "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
                         "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
@@ -681,9 +734,12 @@ class WarehouseDB:
                         "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
                         (actual_sku, location),
                     ).fetchone()
-                    before = float(balance_row[0]) if balance_row else 0.0
-                    delta = float(record["add_quantity"])
-                    after = round(before + delta, 6)
+                    before_decimal = _stored_quantity(balance_row[0]) if balance_row else ZERO_QUANTITY
+                    delta_decimal = quantity_decimal(record["add_quantity"])
+                    after_decimal = before_decimal + delta_decimal
+                    before = float(before_decimal)
+                    delta = float(delta_decimal)
+                    after = float(after_decimal)
                     # Keep an explicit zero-balance row so a location can be
                     # updated to a new value even when the imported quantity is 0.
                     conn.execute(
@@ -691,7 +747,7 @@ class WarehouseDB:
                         "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
                         (actual_sku, location, after, stamp),
                     )
-                    if delta > 1e-9:
+                    if delta > 0.0:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                             "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -745,19 +801,29 @@ class WarehouseDB:
     def dashboard_stats(self) -> dict[str, Any]:
         with self.connect() as conn:
             material_count = conn.execute("SELECT COUNT(*) FROM materials").fetchone()[0]
-            total_qty = conn.execute("SELECT COALESCE(SUM(quantity),0) FROM stock_balances").fetchone()[0]
+            total_qty = sum(
+                (_stored_quantity(row[0]) for row in conn.execute("SELECT quantity FROM stock_balances")),
+                ZERO_QUANTITY,
+            )
             location_count = conn.execute("SELECT COUNT(DISTINCT location) FROM stock_balances").fetchone()[0]
             movement_count = conn.execute("SELECT COUNT(*) FROM movements").fetchone()[0]
             recent = conn.execute("SELECT * FROM movements ORDER BY id DESC LIMIT 8").fetchall()
             return {
                 "material_count": material_count,
-                "total_qty": float(total_qty or 0),
+                "total_qty": float(total_qty),
                 "location_count": location_count,
                 "movement_count": movement_count,
                 "recent": [dict(r) for r in recent],
             }
 
 
-def format_quantity(value: float) -> str:
-    text = f"{float(value):,.3f}".rstrip("0").rstrip(".")
-    return text or "0"
+def format_quantity(value: Any) -> str:
+    """Format all quantities with exactly two decimal places."""
+    try:
+        amount = Decimal(str(value if value is not None else 0))
+        if not amount.is_finite():
+            amount = ZERO_QUANTITY
+        amount = amount.quantize(QUANTITY_CENT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        amount = ZERO_QUANTITY
+    return f"{amount:,.2f}"

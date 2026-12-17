@@ -6,7 +6,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
-from db import WarehouseDB
+from db import WarehouseDB, normalize_quantity
 
 HEADERS = ["物料号", "物料名称", "规格型号", "数量", "库位"]
 
@@ -36,7 +36,7 @@ def make_template(path: str | Path) -> None:
     guide.append(["数量", "必填；非负数；表示本次导入增加的数量，会与当前库存累加。填写 0 表示数量不变，可只更新库位。"])
     guide.append(["库位", "必填；同一物料号可列出多个当前库位。对于本次文件中出现的物料号，文件列出的库位为最新清单；未列出的旧库位会被替换，其现存库存转移到该物料第一条导入库位。数量为 0 也会更新库位，不会清零库存。"])
     guide.append(["库位更新规则", "仅更新本次 Excel 中出现的物料号；导入清单中的库位覆盖该物料当前库位。原库位库存会整体迁移到该物料第一条导入库位，库存总量不减少。若导入多条新库位，原有库存转入 Excel 中该物料的第一条记录；各行数量再分别累加到对应库位。历史出入库流水保留。"])
-    guide.append(["注意", "导入数量采用累加模式：导入 5 表示增加 5，导入 0 表示数量不变。库位迁移生成“库位调整”流水，新增数量生成“导入调整”流水。导入前请备份数据库。"] )
+    guide.append(["注意", "导入数量采用累加模式：导入 5.00 表示增加 5.00，导入 0.00 表示数量不变。库位迁移生成“库位调整”流水，新增数量生成“导入调整”流水。导入前请备份数据库。"] )
     _format_sheet(guide)
     wb.save(path)
 
@@ -81,9 +81,9 @@ def import_snapshot(path: str | Path, db: WarehouseDB) -> tuple[int, int]:
             qty_raw = row[indexes["数量"]] if indexes["数量"] < len(row) else None
             if qty_raw is None or isinstance(qty_raw, bool):
                 raise ValueError("数量为空或格式错误")
-            qty = float(qty_raw)
-            if qty != qty or qty in (float("inf"), float("-inf")) or qty < 0:
-                raise ValueError("数量必须为有限的非负数")
+            qty = normalize_quantity(qty_raw)
+            if qty < 0:
+                raise ValueError("数量必须为非负数")
             if not sku or not name or not location:
                 raise ValueError("物料号、物料名称、库位不能为空")
             key = (sku, location)
@@ -150,4 +150,12 @@ def _format_sheet(ws) -> None:
         values = [len(str(c.value or "")) for c in column[:300]]
         width = min(max(max(values, default=10) + 3, 12), 36)
         ws.column_dimensions[get_column_letter(column[0].column)].width = width
+    quantity_headers = {"数量", "库存数量", "库存变化", "变化前库存", "变化后库存"}
+    quantity_columns = [
+        cell.column for cell in ws[1]
+        if str(cell.value or "").strip() in quantity_headers
+    ]
+    for row in ws.iter_rows(min_row=2):
+        for column_index in quantity_columns:
+            row[column_index - 1].number_format = '#,##0.00;[Red]-#,##0.00'
     ws.row_dimensions[1].height = 24

@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from db import WarehouseDB, normalize_sku
+from db import WarehouseDB, normalize_sku, sum_quantities
 
 
 def lookup_material_payload(
@@ -50,7 +50,7 @@ def lookup_material_payload(
         "description": material["description"],
         "specification": material.get("specification", ""),
         "locations": locations,
-        "total": sum(item["quantity"] for item in locations),
+        "total": sum_quantities(item["quantity"] for item in locations),
         "preferred_location": preferred or "",
         "location_history": list(dict.fromkeys(m["location"] for m in history if m.get("location"))),
     }
