@@ -6,7 +6,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
-from db import WarehouseDB
+from db import WarehouseDB, normalize_quantity
 
 HEADERS = ["物料号", "物料名称", "规格型号", "数量", "库位"]
 
@@ -81,9 +81,9 @@ def import_snapshot(path: str | Path, db: WarehouseDB) -> tuple[int, int]:
             qty_raw = row[indexes["数量"]] if indexes["数量"] < len(row) else None
             if qty_raw is None or isinstance(qty_raw, bool):
                 raise ValueError("数量为空或格式错误")
-            qty = float(qty_raw)
-            if qty != qty or qty in (float("inf"), float("-inf")) or qty < 0:
-                raise ValueError("数量必须为有限的非负数")
+            qty = normalize_quantity(qty_raw)
+            if qty < 0:
+                raise ValueError("数量必须为非负数")
             if not sku or not name or not location:
                 raise ValueError("物料号、物料名称、库位不能为空")
             key = (sku, location)
@@ -150,4 +150,12 @@ def _format_sheet(ws) -> None:
         values = [len(str(c.value or "")) for c in column[:300]]
         width = min(max(max(values, default=10) + 3, 12), 36)
         ws.column_dimensions[get_column_letter(column[0].column)].width = width
+    quantity_headers = {"数量", "库存数量", "库存变化", "变化前库存", "变化后库存"}
+    quantity_columns = [
+        cell.column for cell in ws[1]
+        if str(cell.value or "").strip() in quantity_headers
+    ]
+    for row in ws.iter_rows(min_row=2):
+        for column_index in quantity_columns:
+            row[column_index - 1].number_format = '#,##0.00;[Red]-#,##0.00'
     ws.row_dimensions[1].height = 24
