@@ -161,6 +161,9 @@ def test_fractional_location_adjustment_and_excel_additions_keep_cents(tmp_path)
     assert before == 0.30
     assert after == 0.30
     assert db.get_balance("QTY-08", "C-01") == 0.30
+    assert db.dashboard_stats()["total_qty"] == 0.30
+    from mobile_lookup import lookup_material_payload
+    assert lookup_material_payload(db, "QTY-08")["total"] == 0.30
 
     db.import_stock_additions([("QTY-08", "转库小数", "C-01", "0.15")])
     assert db.get_balance("QTY-08", "C-01") == 0.45
