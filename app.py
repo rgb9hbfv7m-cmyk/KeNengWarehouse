@@ -135,6 +135,8 @@ class WarehouseApp(tk.Tk):
             else:
                 widget = ttk.Entry(form, width=38)
             widget.grid(row=r, column=c + 1, sticky="ew", padx=(0, 28), pady=10)
+            if key == "quantity":
+                widget.bind("<FocusOut>", lambda e, w=widget: self._format_quantity_entry(w))
             widgets[key] = widget
         ttk.Label(form, text="备注").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=10)
         note = ttk.Entry(form, width=90)
@@ -189,6 +191,19 @@ class WarehouseApp(tk.Tk):
                         messagebox.showerror("创建失败", str(exc))
         elif not quiet:
             messagebox.showerror("物料不存在", f"物料号 {sku} 不存在，请先在物料档案中建档。")
+
+    @staticmethod
+    def _format_quantity_entry(widget):
+        raw = widget.get().strip()
+        if not raw:
+            return
+        try:
+            value = normalize_quantity(raw)
+        except ValueError:
+            # Leave invalid/excess-precision input untouched so submit can show its error.
+            return
+        widget.delete(0, tk.END)
+        widget.insert(0, format_quantity(value))
 
     def _submit_movement(self, movement_type, widgets):
         sku = widgets["sku"].get().strip()
