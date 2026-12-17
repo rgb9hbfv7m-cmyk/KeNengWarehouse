@@ -174,4 +174,5 @@ def test_desktop_quantity_input_formats_valid_values_without_hiding_excess_preci
     assert 'widget.bind("<FocusOut>", lambda e, w=widget: self._format_quantity_entry(w))' in source
     assert "value = normalize_quantity(raw)" in source
     assert "self._format_quantity_entry" in source
+    assert 'widget.insert(0, f"{value:.2f}")' in source
 
