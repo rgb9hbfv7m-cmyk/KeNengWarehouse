@@ -203,7 +203,7 @@ class WarehouseApp(tk.Tk):
             # Leave invalid/excess-precision input untouched so submit can show its error.
             return
         widget.delete(0, tk.END)
-        widget.insert(0, format_quantity(value))
+        widget.insert(0, f"{value:.2f}")
 
     def _submit_movement(self, movement_type, widgets):
         sku = widgets["sku"].get().strip()
