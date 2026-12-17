@@ -86,7 +86,7 @@ def test_scan_result_shows_material_summary_without_duplicate_history_row():
     start = HTML.index("function renderMaterial(d)")
     end = HTML.index("function esc(s)", start)
     body = HTML[start:end]
-    assert "总库存：<b>${d.total}</b>" in body
+    assert "总库存：<b>${formatQty(d.total)}</b>" in body
     assert "location_history" not in body
     assert "${history}" not in body
     assert "body.scan-result-ready .result" in HTML
@@ -178,7 +178,7 @@ def test_scan_result_stock_locations_show_location_only():
     body = HTML[start:end]
     assert '<div class="stock-location">库位：${esc(x.location)}</div>' in body
     assert "${x.quantity}" not in body
-    assert "总库存：<b>${d.total}</b>" in body
+    assert "总库存：<b>${formatQty(d.total)}</b>" in body
     assert '<div class="stocklist">' in body
 
 def test_mobile_quantity_fields_and_summaries_use_two_decimal_precision():
