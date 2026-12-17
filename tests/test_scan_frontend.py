@@ -188,3 +188,5 @@ def test_mobile_quantity_fields_and_summaries_use_two_decimal_precision():
     assert "formatQty(d.total)" in HTML
     assert "formatQty(d.balance_before)" in HTML
     assert "formatQty(d.balance_after)" in HTML
+    assert "fractionalDigits>2" in HTML
+    assert "Math.round(number*100)" in HTML
