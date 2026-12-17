@@ -152,3 +152,17 @@ def test_mobile_movement_api_accepts_fractional_quantities(tmp_path, monkeypatch
     })
     assert rejected.status_code == 400
     assert "最多保留两位小数" in rejected.get_json()["error"]
+
+def test_fractional_location_adjustment_and_excel_additions_keep_cents(tmp_path):
+    db = WarehouseDB(tmp_path / "warehouse.db")
+    db.record_movement("QTY-08", "入库", "0.10", "A-01", "2026-12-17 11:00:00", description="转库小数")
+    db.record_movement("QTY-08", "入库", "0.20", "B-01", "2026-12-17 11:01:00")
+    before, after = db.adjust_material_location("QTY-08", "C-01", "2026-12-17 11:02:00")
+    assert before == 0.30
+    assert after == 0.30
+    assert db.get_balance("QTY-08", "C-01") == 0.30
+
+    db.import_stock_additions([("QTY-08", "转库小数", "C-01", "0.15")])
+    assert db.get_balance("QTY-08", "C-01") == 0.45
+    assert db.dashboard_stats()["total_qty"] == 0.45
+
