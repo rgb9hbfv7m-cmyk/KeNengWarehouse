@@ -7,7 +7,7 @@ import sys
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime
-from db import WarehouseDB, format_quantity
+from db import WarehouseDB, format_quantity, normalize_quantity, sum_quantities
 from excel_io import make_template, import_snapshot, export_workbook
 from app_paths import APP_HOME, DB_PATH, ensure_data_dirs
 
@@ -15,15 +15,10 @@ ensure_data_dirs()
 
 
 def parse_quantity(text: str, allow_zero: bool = False) -> float:
-    try:
-        value = float(text.strip())
-    except Exception as exc:
-        raise ValueError("数量必须是数字。") from exc
-    if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError("数量格式无效。")
+    value = normalize_quantity(text.strip())
     if value < 0 or (not allow_zero and value <= 0):
         raise ValueError("数量必须大于 0。" if not allow_zero else "数量不能小于 0。")
-    return round(value, 6)
+    return value
 
 
 def display_time() -> str:
@@ -440,9 +435,8 @@ class WarehouseApp(tk.Tk):
             return
         rows = self.db.list_inventory(self.inventory_search.get())
         self._clear_tree(self.inventory_tree)
-        total = 0.0
+        total = sum_quantities(r["quantity"] for r in rows)
         for r in rows:
-            total += r["quantity"]
             self.inventory_tree.insert("", "end", values=(r["sku"], r["description"], r.get("specification", ""), r["location"], format_quantity(r["quantity"]), r["updated_at"]))
         self.inventory_summary.configure(text=f"共 {len(rows)} 条物料-库位库存记录；合计库存数量：{format_quantity(total)}")
 
