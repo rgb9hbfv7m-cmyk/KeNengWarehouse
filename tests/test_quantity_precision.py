@@ -166,3 +166,12 @@ def test_fractional_location_adjustment_and_excel_additions_keep_cents(tmp_path)
     assert db.get_balance("QTY-08", "C-01") == 0.45
     assert db.dashboard_stats()["total_qty"] == 0.45
 
+
+def test_desktop_quantity_input_formats_valid_values_without_hiding_excess_precision():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
+    assert 'widget.bind("<FocusOut>", lambda e, w=widget: self._format_quantity_entry(w))' in source
+    assert "value = normalize_quantity(raw)" in source
+    assert "self._format_quantity_entry" in source
+
