@@ -123,6 +123,25 @@ class WarehouseDBTests(unittest.TestCase):
         self.assertEqual(payload["locations"], [])
         self.assertEqual(payload["preferred_location"], "NEW-LOC")
 
+    def test_zero_stock_rows_are_not_returned_even_if_legacy_rows_reappear(self):
+        from mobile_lookup import lookup_material_payload
+
+        self.db.record_movement("A007", "入库", 3, "A-01", "2026-12-14 12:20:00", description="旧零行过滤")
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                ("A007", "OLD-ZERO", 0, "2026-12-14 12:21:00"),
+            )
+
+        self.assertEqual(self.db.list_locations("A007"), ["A-01"])
+        self.assertEqual(
+            [(r["location"], r["quantity"]) for r in self.db.list_inventory() if r["sku"] == "A007"],
+            [("A-01", 3.0)],
+        )
+        payload = lookup_material_payload(self.db, "A007")
+        self.assertEqual(payload["locations"], [{"location": "A-01", "quantity": 3.0}])
+        self.assertEqual(payload["total"], 3.0)
+
     def test_importing_zero_for_current_location_does_not_keep_zero_balance_row(self):
         self.db.save_material("A006", "零数量导入测试")
         self.db.import_stock_additions([("A006", "零数量导入测试", "NEW-LOC", 0)])
