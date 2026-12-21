@@ -130,7 +130,7 @@ def test_legacy_database_quantity_precision_is_migrated_once(tmp_path):
     assert movement["delta_qty"] == 1.24
     assert movement["balance_after"] == 1.24
     with db.connect() as migrated:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 3
 
 
 def test_mobile_movement_api_accepts_fractional_quantities(tmp_path, monkeypatch):
