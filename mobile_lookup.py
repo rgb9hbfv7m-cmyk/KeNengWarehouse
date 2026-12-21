@@ -35,10 +35,13 @@ def lookup_material_payload(
         locations.append({"location": location, "quantity": quantity})
 
     history = database.list_movements(sku=actual_sku, limit=100)
-    preferred = next((
-        m["location"] for m in history
-        if m.get("movement_type") in ("入库", "库位调整")
-    ), None)
+    # The balance row is the authoritative current location, including at zero stock.
+    preferred = database.get_preferred_location(actual_sku)
+    if not preferred:
+        preferred = next((
+            m["location"] for m in history
+            if m.get("movement_type") in ("入库", "库位调整")
+        ), None)
     if not preferred:
         preferred = next((m["location"] for m in history if float(m.get("balance_after", 0)) > 0), None)
     if not preferred:
