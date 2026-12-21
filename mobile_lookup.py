@@ -30,7 +30,7 @@ def lookup_material_payload(
 
     actual_sku = material["sku"]
     locations = []
-    for location in database.list_locations(actual_sku):
+    for location in database.list_locations(actual_sku, only_positive=True):
         quantity = database.get_balance(actual_sku, location)
         locations.append({"location": location, "quantity": quantity})
 
