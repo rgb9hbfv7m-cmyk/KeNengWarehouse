@@ -185,6 +185,10 @@ class WarehouseDB:
                 conn.execute("DELETE FROM stock_balances WHERE quantity <= 0")
                 conn.execute(f"PRAGMA user_version = {QUANTITY_SCHEMA_VERSION}")
 
+            # Also repeat the zero-row cleanup at startup. This protects against
+            # databases that were opened again by an older build after migration.
+            conn.execute("DELETE FROM stock_balances WHERE quantity <= 0")
+
     def get_material(self, sku: str) -> dict[str, Any] | None:
         normalized = normalize_sku(sku)
         if not normalized:
