@@ -1,16 +1,74 @@
-# Changelog
+# 更新记录（V2.7–V3.2.2）
 
-## V3.2.2
+## V3.2.2 — 保留零库存物料及唯一当前库位
+- 出库后库存归零时保留当前库位余额记录，数量为 0.00；物料档案和库位可供后续再次入库使用。
+- 每个物料号只保留一条物料档案及一条当前库位余额记录；入库变更库位时迁移原库存并记录调整流水。
+- 首次升级自动合并重复物料/库位记录；V3.2.1 曾删除的零库存库位可根据历史流水恢复。
+- Excel 每个物料号仅接受一条记录和一个库位；零数量导入仅更新库位，不丢失物料档案。
+- 库存查询和 Excel 当前库存页包含零库存物料；手机当前库存数量明细仍只显示正库存。
 
-- Retain zero-quantity stock balance rows as the material's last/current location.
-- Keep one material record and one current location per normalized SKU.
-- Restore zero-stock location hints during migration from V3.2.1 movement history.
-- Transfer an existing balance when inbound or Excel import changes the current location; retain audit movements.
-- Show zero-stock materials in the desktop inventory list and Excel export, while mobile positive-stock detail remains unchanged.
-- Update regression tests for outbound-to-zero, re-inbound to the remembered location, Excel imports, duplicate material/location cleanup, and V3.2.1 data recovery.
+## V3.2.1 — 清理零库存库位与覆盖旧位置
+- 完全出库后删除当前库存余额行，避免旧库位以 0.00 数量残留。
+- 首次升级时一次性清除旧数据库中所有零库存余额行；出入库历史流水和库位变更记录保留。
+- Excel 和手机端零数量库位更新不再新增零库存余额行，最新推荐库位继续从历史流水中读取。
+- 电脑库存查询、库位选项和手机扫码结果仅显示有实际库存的库位；库位更新时移除未列出的旧位置，原有正数库存按原规则转移。
 
-## V3.2.1
+## V3.2.0 — 全系统数量精度统一为两位小数
+- 手机端、电脑端、库存统计、汇总及出入库流水的数量统一固定显示两位小数。
+- 入库、出库、库位调整和 Excel 导入统一支持最多两位小数，库存加减使用 Decimal 按分精度计算。
+- Excel 模板及导出工作簿中的数量列统一设置两位小数格式。
+- 首次升级时将旧数据库库存余额及历史流水中的数量字段统一规范到两位小数。
 
-- Remove stale zero-stock balance locations from active inventory results.
-- Standardize quantity display and storage to two decimal places.
-- Retain historical movement records and support zero-quantity mobile location adjustment.
+## V3.1.9 — 移除重复的历史库位显示
+- 手机端扫码结果卡片只显示当前库存库位明细，不再追加底部重复的历史库位行。
+- 保留红框内的物料信息、规格型号、总库存及当前库位行；不显示空白重复行。
+- 仅调整结果卡片显示，不修改库存、库位或历史流水数据。
+
+## V3.1.8 — 当前库存库位明细仅显示库位
+- 手机端扫码查询结果中的当前库存库位明细，每行改为“库位：7”，不再显示冒号后的库位数量，也不显示列表圆点。
+- “总库存”数量继续显示；仅调整结果卡片显示，不修改库存、库位或历史流水数据。
+
+## V3.1.7 — 扫码物料信息显示统一
+- 手机端扫码结果最后一行统一显示为普通信息行“库位：…”，与物料名称、规格型号和总库存等信息保持相同文字样式。
+- 保留原有库位记录内容及顺序；仅调整展示标签和样式，不改变库存或库位数据。
+
+
+## V3.1.6 — 手机端零数量库位调整
+- 手机端入库数量为 0 时仅调整已建档物料库位，不增加/减少库存。
+- 原多库位库存合并到目标库位，旧库位当前记录清除，库存总量保持不变。
+- 电脑端日志分类为“库位调整”，保留历史流水；调整后优先推荐新库位。
+- 出库数量仍须大于 0；扫码 Worker 缓存版本更新。
+
+## V3.1.5 — 扫码成功后卸载摄像头视图
+- 扫码成功与手动停止共用停止逻辑，清理定时器、请求、Worker、媒体轨道及 video DOM。
+
+## V3.1.4 — 安卓/iPhone 扫码自动停止
+- 统一扫码成功后的停止入口，优化 iOS 视频释放及窄屏/短屏布局。
+
+## V3.1.3 — Excel 与手机扫码修正
+- Excel 导入数量采用累加语义，并按规则迁移库位；增加“库位调整”流水。
+- 扫码成功后隐藏摄像头区域，压缩手机结果页布局。
+
+## V3.1.2 — Excel 库位快照与扫码页面
+- 导入文件内物料的库位清单按快照规则更新；数量为 0 不改变库存。
+- 优化手机扫码结果布局。
+
+## V3.1.1 — Windows 启动脚本
+- 修正启动入口、Python 解释器探测和日志输出。
+
+## V3.1 — 数据一致性与物料信息
+- 手机与电脑统一数据库路径；修复 SKU 规范化查询。
+- 增加规格型号、Excel 字段兼容、桌面刷新及复制物料号。
+
+## V3.0.2 / V3.0.1 — 桌面入口
+- 主按钮进入 Windows 桌面管理界面；手机扫码网页使用独立入口。
+- 修正管理网页地址使用局域网 IP。
+
+## V3.0 — HTTPS 与 iPhone 支持
+- 增加持久本地 CA、iOS 描述文件和证书引导页；扫码兼容回退使用本地 ZXing-C++。
+
+## V2.9 — 品牌与便携打包
+- 统一产品名称，增加 Windows 图形启动器和 PyInstaller 便携构建。
+
+## V2.7–V2.8 — 本地高速扫码
+- 增加浏览器 BarcodeDetector / Worker 与本地 ZXing-C++ 回退；修复相机启动等待和无响应 Worker。
