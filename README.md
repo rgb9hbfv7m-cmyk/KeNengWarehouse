@@ -1,8 +1,12 @@
-# 科能仓库管理系统 V3.2.0
+# 科能仓库管理系统 V3.2.1
 
 Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python、Tkinter、Flask、SQLite；扫码识别优先在手机本机执行，兼容回退由仓库电脑本地 ZXing-C++ 完成。
 
-## V3.2.0 更新
+## V3.2.1 更新
+
+- 清理无效零库存库位：完全出库后删除该库位的当前库存余额行，不再在库存查询中显示 0.00 的旧库位。
+- 首次升级时清理旧数据库中所有零库存余额行；历史出入库流水保留，最新推荐库位仍从流水记录中获取。
+- Excel/手机零数量库位更新不再创建空库存余额行；电脑端、手机端库存列表只显示实际有库存的库位。
 
 - 全系统数量精度统一为两位小数：手机端、电脑端、库存统计、汇总、出入库流水及 Excel 导出统一显示两位小数。
 - 电脑端数量输入离开输入框时，合法数值自动补齐为两位小数；手机端数量输入也会显示两位小数。入库、出库和 Excel 导入支持最多两位小数（例如 0.25、1.50）；超过两位小数会明确提示，不会静默截断。
@@ -23,7 +27,7 @@ Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python
 
 1. 将源码解压到英文路径，例如 `D:\KeNengWarehouse`。
 2. 双击 `build_windows_release.bat`。脚本自动创建 `.build_venv`、安装 requirements 和 PyInstaller，并使用 `warehouse_build.spec` 打包。
-3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.2.0.zip`。
+3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.2.1.zip`。
 4. 发行采用 PyInstaller onedir：`KeNengWarehouse.exe` 必须与 `_internal` 文件夹一起分发，不能只复制 EXE。
 
 ## 日常使用与升级

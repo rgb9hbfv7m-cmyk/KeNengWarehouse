@@ -112,20 +112,25 @@ def test_legacy_database_quantity_precision_is_migrated_once(tmp_path):
         CREATE TABLE movements (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL, description_snapshot TEXT NOT NULL, movement_type TEXT NOT NULL, quantity REAL NOT NULL, delta_qty REAL NOT NULL, balance_before REAL NOT NULL, balance_after REAL NOT NULL, location TEXT NOT NULL, occurred_at TEXT NOT NULL, operator TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         INSERT INTO materials VALUES ('QTY-06', '旧数据', '2026-01-01', '2026-01-01');
         INSERT INTO stock_balances VALUES ('QTY-06', 'A-01', 1.236, '2026-01-01');
+        INSERT INTO stock_balances VALUES ('QTY-06', 'OLD-ZERO', 0, '2026-01-01');
         INSERT INTO movements (sku, description_snapshot, movement_type, quantity, delta_qty, balance_before, balance_after, location, occurred_at, created_at)
         VALUES ('QTY-06', '旧数据', '入库', 1.236, 1.236, 0, 1.236, 'A-01', '2026-01-01', '2026-01-01');
+        PRAGMA user_version = 1;
     """)
     conn.commit()
     conn.close()
 
     db = WarehouseDB(path)
     assert db.get_balance("QTY-06", "A-01") == 1.24
+    assert db.get_balance("QTY-06", "OLD-ZERO") == 0
+    assert db.list_locations("QTY-06") == ["A-01"]
+    assert [r["location"] for r in db.list_inventory() if r["sku"] == "QTY-06"] == ["A-01"]
     movement = db.list_movements(sku="QTY-06")[0]
     assert movement["quantity"] == 1.24
     assert movement["delta_qty"] == 1.24
     assert movement["balance_after"] == 1.24
     with db.connect() as migrated:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_mobile_movement_api_accepts_fractional_quantities(tmp_path, monkeypatch):
