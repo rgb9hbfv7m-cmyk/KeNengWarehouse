@@ -97,5 +97,38 @@ class WarehouseDBTests(unittest.TestCase):
         self.assertEqual(latest["balance_after"], 8)
         self.assertEqual(latest["delta_qty"], 5)
 
+
+    def test_full_outbound_removes_active_location_but_keeps_movement_history(self):
+        from mobile_lookup import lookup_material_payload
+
+        self.db.record_movement("A004", "入库", 2, "OLD-LOC", "2026-12-14 12:00:00", description="耗尽库存测试")
+        self.db.record_movement("A004", "出库", 2, "OLD-LOC", "2026-12-14 12:01:00")
+
+        self.assertEqual(self.db.list_locations("A004"), [])
+        self.assertEqual([r for r in self.db.list_inventory() if r["sku"] == "A004"], [])
+        payload = lookup_material_payload(self.db, "A004")
+        self.assertEqual(payload["locations"], [])
+        self.assertEqual(payload["total"], 0)
+        self.assertEqual(payload["preferred_location"], "OLD-LOC")
+        self.assertEqual(self.db.list_movements(sku="A004")[0]["balance_after"], 0)
+
+    def test_zero_stock_location_adjustment_records_hint_without_balance_row(self):
+        from mobile_lookup import lookup_material_payload
+
+        self.db.save_material("A005", "无库存库位测试")
+        self.db.adjust_material_location("A005", "NEW-LOC", "2026-12-14 12:10:00")
+        self.assertEqual(self.db.list_locations("A005"), [])
+        self.assertEqual([r for r in self.db.list_inventory() if r["sku"] == "A005"], [])
+        payload = lookup_material_payload(self.db, "A005")
+        self.assertEqual(payload["locations"], [])
+        self.assertEqual(payload["preferred_location"], "NEW-LOC")
+
+    def test_importing_zero_for_current_location_does_not_keep_zero_balance_row(self):
+        self.db.save_material("A006", "零数量导入测试")
+        self.db.import_stock_additions([("A006", "零数量导入测试", "NEW-LOC", 0)])
+        self.assertEqual(self.db.list_locations("A006"), [])
+        self.assertEqual([r for r in self.db.list_inventory() if r["sku"] == "A006"], [])
+        self.assertEqual(self.db.list_movements(sku="A006")[0]["movement_type"], "库位调整")
+
 if __name__ == "__main__":
     unittest.main()
