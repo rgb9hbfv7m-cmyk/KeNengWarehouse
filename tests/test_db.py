@@ -142,6 +142,16 @@ class WarehouseDBTests(unittest.TestCase):
         self.assertEqual(payload["locations"], [{"location": "A-01", "quantity": 3.0}])
         self.assertEqual(payload["total"], 3.0)
 
+        # Reopening a database at the current schema version must also remove
+        # zero rows left behind if an older executable was run afterward.
+        reopened = WarehouseDB(self.db.db_path)
+        with reopened.connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM stock_balances WHERE sku=? AND quantity <= 0",
+                ("A007",),
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+
     def test_importing_zero_for_current_location_does_not_keep_zero_balance_row(self):
         self.db.save_material("A006", "零数量导入测试")
         self.db.import_stock_additions([("A006", "零数量导入测试", "NEW-LOC", 0)])
