@@ -164,7 +164,7 @@ class WarehouseApp(tk.Tk):
             widgets["description"].insert(0, material["description"])
             widgets["specification"].delete(0, tk.END)
             widgets["specification"].insert(0, material.get("specification", ""))
-            locations = self.db.list_locations(sku, only_positive=(movement_type == "出库"))
+            locations = self.db.list_locations(sku, only_positive=True)
             widgets["location"]["values"] = locations
             if movement_type == "出库":
                 if len(locations) == 1:
