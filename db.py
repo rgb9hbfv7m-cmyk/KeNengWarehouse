@@ -15,6 +15,7 @@ from typing import Any, Iterable
 QUANTITY_CENT = Decimal("0.01")
 ZERO_QUANTITY = Decimal("0.00")
 QUANTITY_SCHEMA_VERSION = 2
+STOCK_SCHEMA_VERSION = 3
 
 
 def quantity_decimal(value: Any) -> Decimal:
@@ -137,7 +138,10 @@ def _find_material_row(conn: sqlite3.Connection, normalized_sku: str):
         return None
     matches = [item for item in conn.execute("SELECT * FROM materials")
                if normalize_sku(item["sku"]).casefold() == normalized_sku.casefold()]
-    return matches[0] if len(matches) == 1 else None
+    if matches:
+        # Legacy normalized SKU variants are consolidated during initialization.
+        return max(matches, key=lambda item: (item["updated_at"], item["sku"]))
+    return None
 
 
 class WarehouseDB:
@@ -154,7 +158,7 @@ class WarehouseDB:
         return conn
 
     def initialize(self) -> None:
-        """Create new schema and safely migrate databases created by V2.9/V3.0."""
+        """Create schema and migrate legacy data without discarding zero-stock locations."""
         with self.connect() as conn:
             conn.executescript(SCHEMA)
             material_columns = {row[1] for row in conn.execute("PRAGMA table_info(materials)")}
@@ -164,8 +168,6 @@ class WarehouseDB:
             if "specification_snapshot" not in movement_columns:
                 conn.execute("ALTER TABLE movements ADD COLUMN specification_snapshot TEXT NOT NULL DEFAULT ''")
 
-            # Normalize pre-existing stock and ledger quantities once, preserving
-            # the database while migrating historical values to hundredths.
             schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if schema_version < QUANTITY_SCHEMA_VERSION:
                 conn.execute(
@@ -179,15 +181,152 @@ class WarehouseDB:
                     "OR balance_before != ROUND(balance_before, 2) "
                     "OR balance_after != ROUND(balance_after, 2)"
                 )
-                # A zero-balance row is not an active stock location. Keep the
-                # location in the movement ledger, but remove the empty balance
-                # row so old locations do not remain in inventory queries.
-                conn.execute("DELETE FROM stock_balances WHERE quantity <= 0")
                 conn.execute(f"PRAGMA user_version = {QUANTITY_SCHEMA_VERSION}")
 
-            # Also repeat the zero-row cleanup at startup. This protects against
-            # databases that were opened again by an older build after migration.
-            conn.execute("DELETE FROM stock_balances WHERE quantity <= 0")
+            self._migrate_single_location_model(conn)
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_balances_one_location "
+                "ON stock_balances(sku)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_materials_sku_nocase "
+                "ON materials(sku COLLATE NOCASE)"
+            )
+            conn.execute(f"PRAGMA user_version = {STOCK_SCHEMA_VERSION}")
+
+    def _migrate_single_location_model(self, conn: sqlite3.Connection) -> None:
+        """Merge legacy duplicate material/location rows and restore zero-stock location hints.
+
+        The current balance table becomes one row per SKU. Its quantity may be
+        zero; the row then records the last known/current location for the next
+        inbound transaction. Historical movements are never deleted.
+        """
+        stamp = now_text()
+        all_materials = [dict(row) for row in conn.execute("SELECT * FROM materials ORDER BY sku")]
+        material_groups: dict[str, list[dict[str, Any]]] = {}
+        for material in all_materials:
+            key = normalize_sku(material["sku"]).casefold()
+            if key:
+                material_groups.setdefault(key, []).append(material)
+
+        # Merge records whose SKU differs only by case or compatibility characters.
+        for group in material_groups.values():
+            if len(group) < 2:
+                continue
+            normalized_candidate = normalize_sku(group[0]["sku"])
+            keeper = next(
+                (row for row in group if row["sku"] == normalized_candidate),
+                max(group, key=lambda row: (row["updated_at"], row["sku"])),
+            )
+            keep_sku = keeper["sku"]
+            aliases = [row["sku"] for row in group]
+            placeholders = ",".join("?" for _ in aliases)
+            balances = [dict(row) for row in conn.execute(
+                f"SELECT * FROM stock_balances WHERE sku IN ({placeholders})", aliases
+            )]
+            total = sum((_stored_quantity(row["quantity"]) for row in balances), ZERO_QUANTITY)
+            latest_movement = conn.execute(
+                f"SELECT location FROM movements WHERE sku IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+                aliases,
+            ).fetchone()
+            if latest_movement:
+                current_location = str(latest_movement["location"])
+            elif balances:
+                current_location = str(max(balances, key=lambda row: row["updated_at"])["location"])
+            else:
+                current_location = ""
+
+            newest = max(group, key=lambda row: (row["updated_at"], row["sku"]))
+            specification = next(
+                (row["specification"] for row in sorted(
+                    group, key=lambda row: (row["updated_at"], row["sku"]), reverse=True
+                ) if str(row.get("specification") or "").strip()),
+                "",
+            )
+            conn.execute(
+                "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
+                (newest["description"], specification, stamp, keep_sku),
+            )
+            for alias in aliases:
+                if alias != keep_sku:
+                    conn.execute("UPDATE movements SET sku=? WHERE sku=?", (keep_sku, alias))
+            conn.execute(f"DELETE FROM stock_balances WHERE sku IN ({placeholders})", aliases)
+            for alias in aliases:
+                if alias != keep_sku:
+                    conn.execute("DELETE FROM materials WHERE sku=?", (alias,))
+            if current_location and (balances or latest_movement):
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                    (keep_sku, current_location, float(total), stamp),
+                )
+
+        # Collapse multiple locations for each remaining material into one location.
+        skus = [row[0] for row in conn.execute("SELECT sku FROM materials")]
+        for sku in skus:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT location, quantity, updated_at FROM stock_balances WHERE sku=? "
+                "ORDER BY updated_at DESC, location", (sku,)
+            )]
+            if len(rows) > 1:
+                latest = conn.execute(
+                    "SELECT location FROM movements WHERE sku=? ORDER BY id DESC LIMIT 1", (sku,)
+                ).fetchone()
+                if latest:
+                    destination = str(latest["location"])
+                else:
+                    positive = [row for row in rows if _stored_quantity(row["quantity"]) > ZERO_QUANTITY]
+                    destination = str((positive or rows)[0]["location"])
+
+                total = sum((_stored_quantity(row["quantity"]) for row in rows), ZERO_QUANTITY)
+                destination_row = next(
+                    (row for row in rows if str(row["location"]).casefold() == destination.casefold()),
+                    None,
+                )
+                destination_before = (
+                    _stored_quantity(destination_row["quantity"]) if destination_row else ZERO_QUANTITY
+                )
+                moved_total = total - destination_before
+                for old in rows:
+                    old_location = str(old["location"])
+                    old_qty = _stored_quantity(old["quantity"])
+                    if old_location.casefold() == destination.casefold() or old_qty == ZERO_QUANTITY:
+                        continue
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (sku, "", "", "库位调整", float(old_qty), float(-old_qty),
+                         float(old_qty), 0.0, old_location, stamp, "系统迁移",
+                         f"数据库升级：当前库位统一迁移至 {destination}", stamp),
+                    )
+                if moved_total > ZERO_QUANTITY:
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (sku, "", "", "库位调整", float(moved_total), float(moved_total),
+                         float(destination_before), float(total), destination, stamp, "系统迁移",
+                         "数据库升级：合并重复库位余额", stamp),
+                    )
+                conn.execute("DELETE FROM stock_balances WHERE sku=?", (sku,))
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                    (sku, destination, float(total), stamp),
+                )
+            elif len(rows) == 1:
+                # A zero row is valid: it preserves the current/default location.
+                continue
+            else:
+                # V3.2.1 deleted these rows; reconstruct the last known location
+                # from the movement ledger for each material with history.
+                latest = conn.execute(
+                    "SELECT location FROM movements WHERE sku=? ORDER BY id DESC LIMIT 1", (sku,)
+                ).fetchone()
+                if latest and str(latest["location"] or "").strip():
+                    conn.execute(
+                        "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,0,?)",
+                        (sku, str(latest["location"]), stamp),
+                    )
 
     def get_material(self, sku: str) -> dict[str, Any] | None:
         normalized = normalize_sku(sku)
@@ -255,6 +394,22 @@ class WarehouseDB:
             ).fetchone()
             return normalize_quantity(row[0]) if row else 0.0
 
+    def get_preferred_location(self, sku: str) -> str:
+        """Return the remembered current location, including when stock is zero."""
+        material = self.get_material(sku)
+        actual_sku = material["sku"] if material else normalize_sku(sku)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT location FROM stock_balances WHERE sku=?", (actual_sku,)
+            ).fetchone()
+            if row:
+                return str(row["location"])
+            history = conn.execute(
+                "SELECT location FROM movements WHERE sku=? ORDER BY id DESC LIMIT 1",
+                (actual_sku,),
+            ).fetchone()
+            return str(history["location"]) if history else ""
+
     def record_movement(
         self,
         sku: str,
@@ -267,7 +422,7 @@ class WarehouseDB:
         description: str | None = None,
         specification: str | None = None,
     ) -> tuple[float, float]:
-        """Record an IN/OUT movement using exact hundredth arithmetic."""
+        """Record movement while maintaining exactly one current location per SKU."""
         sku, location = normalize_sku(sku), str(location or "").strip()
         description = str(description or "").strip()
         specification = str(specification or "").strip()
@@ -280,6 +435,7 @@ class WarehouseDB:
             raise ValueError("数量必须大于 0。")
         if not str(occurred_at or "").strip():
             raise ValueError("业务时间不能为空。")
+
         stamp = now_text()
         with self.connect() as conn:
             material = _find_material_row(conn, sku)
@@ -302,29 +458,66 @@ class WarehouseDB:
                         "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
                         (desc, spec, stamp, actual_sku),
                     )
-            row = conn.execute(
-                "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
-                (actual_sku, location),
+
+            balance_row = conn.execute(
+                "SELECT location, quantity FROM stock_balances WHERE sku=?", (actual_sku,)
             ).fetchone()
-            before_decimal = _stored_quantity(row[0]) if row else ZERO_QUANTITY
+            if balance_row:
+                current_location = str(balance_row["location"])
+                before_decimal = _stored_quantity(balance_row["quantity"])
+                if current_location.casefold() != location.casefold():
+                    if movement_type == "出库":
+                        raise ValueError(
+                            f"物料当前库位为 {current_location}，不能从 {location} 出库；请先调整库位或选择当前库位。"
+                        )
+                    if before_decimal > ZERO_QUANTITY:
+                        old_qty = float(before_decimal)
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, desc, spec, "库位调整", old_qty, -old_qty, old_qty, 0.0,
+                             current_location, str(occurred_at).strip(), str(operator or "").strip(),
+                             f"入库库位变更；原库存转移至 {location}", stamp),
+                        )
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, desc, spec, "库位调整", old_qty, old_qty, 0.0, old_qty,
+                             location, str(occurred_at).strip(), str(operator or "").strip(),
+                             f"接收原库位 {current_location} 转入库存", stamp),
+                        )
+                    conn.execute(
+                        "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=?",
+                        (location, stamp, actual_sku),
+                    )
+                elif current_location != location:
+                    conn.execute(
+                        "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=?",
+                        (location, stamp, actual_sku),
+                    )
+            else:
+                before_decimal = ZERO_QUANTITY
+                if movement_type == "出库":
+                    raise ValueError(
+                        f"库位 {location} 库存不足：当前 {format_quantity(before_decimal)}，本次出库 {format_quantity(qty)}。"
+                    )
+
             delta_decimal = qty if movement_type == "入库" else -qty
             after_decimal = before_decimal + delta_decimal
             if after_decimal < ZERO_QUANTITY:
                 raise ValueError(
                     f"库位 {location} 库存不足：当前 {format_quantity(before_decimal)}，本次出库 {format_quantity(qty)}。"
                 )
+
             before, delta, after = float(before_decimal), float(delta_decimal), float(after_decimal)
-            if after_decimal == ZERO_QUANTITY:
-                conn.execute(
-                    "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                    (actual_sku, location),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                    (actual_sku, location, after, stamp),
-                )
+            conn.execute(
+                "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(sku) DO UPDATE SET location=excluded.location, "
+                "quantity=excluded.quantity, updated_at=excluded.updated_at",
+                (actual_sku, location, after, stamp),
+            )
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -344,7 +537,7 @@ class WarehouseDB:
         description: str | None = None,
         specification: str | None = None,
     ) -> tuple[float, float]:
-        """Move all current stock for one material to a single location."""
+        """Move all stock to one location and retain that location even at zero."""
         sku = normalize_sku(sku)
         location = str(location or "").strip()
         description = str(description or "").strip()
@@ -354,6 +547,7 @@ class WarehouseDB:
             raise ValueError("物料号和目标库位不能为空。")
         if not occurred_at:
             raise ValueError("业务时间不能为空。")
+
         stamp = now_text()
         with self.connect() as conn:
             material = _find_material_row(conn, sku)
@@ -367,55 +561,51 @@ class WarehouseDB:
                     "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
                     (desc, spec, stamp, actual_sku),
                 )
+
             balances = conn.execute(
                 "SELECT location, quantity FROM stock_balances WHERE sku=? ORDER BY location",
                 (actual_sku,),
             ).fetchall()
             quantities = [_stored_quantity(row["quantity"]) for row in balances]
-            total_before_decimal = sum(quantities, ZERO_QUANTITY)
-            destination_key = location.casefold()
-            destination_index = next(
-                (index for index, row in enumerate(balances)
-                 if str(row["location"]).casefold() == destination_key),
-                None,
+            total_decimal = sum(quantities, ZERO_QUANTITY)
+            destination_before_decimal = sum(
+                (qty for row, qty in zip(balances, quantities)
+                 if str(row["location"]).casefold() == location.casefold()),
+                ZERO_QUANTITY,
             )
-            destination_before_decimal = (
-                quantities[destination_index] if destination_index is not None else ZERO_QUANTITY
-            )
-            moved_total_decimal = total_before_decimal - destination_before_decimal
-            for row, old_quantity_decimal in zip(balances, quantities):
+            moved_decimal = total_decimal - destination_before_decimal
+
+            for row, old_qty in zip(balances, quantities):
                 old_location = str(row["location"])
-                if old_location.casefold() == destination_key:
+                if old_location.casefold() == location.casefold() or old_qty == ZERO_QUANTITY:
                     continue
-                if old_quantity_decimal == ZERO_QUANTITY:
-                    continue
-                old_quantity = float(old_quantity_decimal)
                 conn.execute(
                     "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                     "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (actual_sku, desc, spec, "库位调整", abs(old_quantity), -old_quantity,
-                     old_quantity, 0.0, old_location, occurred_at, str(operator or "").strip(),
-                     f"手机端库位调整；原库位库存转移至 {location}。{str(note or '').strip()}".strip(), stamp),
+                    (actual_sku, desc, spec, "库位调整", float(old_qty), float(-old_qty),
+                     float(old_qty), 0.0, old_location, occurred_at, str(operator or "").strip(),
+                     f"库位调整；原库位库存转移至 {location}。{str(note or '').strip()}".strip(), stamp),
                 )
-            total_before = float(total_before_decimal)
+
+            total = float(total_decimal)
             destination_before = float(destination_before_decimal)
-            moved_total = float(moved_total_decimal)
+            moved = float(moved_decimal)
             conn.execute("DELETE FROM stock_balances WHERE sku=?", (actual_sku,))
-            if total_before_decimal > ZERO_QUANTITY:
-                conn.execute(
-                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
-                    (actual_sku, location, total_before, stamp),
-                )
+            # Zero is valid: this row preserves the current/default location.
+            conn.execute(
+                "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                (actual_sku, location, total, stamp),
+            )
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (actual_sku, desc, spec, "库位调整", abs(moved_total), moved_total,
-                 destination_before, total_before, location, occurred_at, str(operator or "").strip(),
-                 f"手机端库位调整；物料当前库位设为 {location}，库存总量保持不变。{str(note or '').strip()}".strip(), stamp),
+                (actual_sku, desc, spec, "库位调整", abs(moved), moved,
+                 destination_before, total, location, occurred_at, str(operator or "").strip(),
+                 f"库位调整；当前库位设为 {location}，库存总量保持不变。{str(note or '').strip()}".strip(), stamp),
             )
-            return total_before, total_before
+            return total, total
 
     def set_snapshot_balance(
         self, sku: str, description: str, location: str, target_quantity: float,
@@ -430,24 +620,16 @@ class WarehouseDB:
         self, items: Iterable[tuple],
         operator: str = "Excel导入", note: str = "Excel 库存快照导入"
     ) -> list[tuple[float, float]]:
-        """Apply an authoritative location snapshot for every SKU in ``items``.
+        """Set absolute balances while enforcing one current location per SKU.
 
-        For each SKU represented in the import, the imported location list is
-        authoritative: existing balance rows at locations omitted from the file
-        are adjusted to zero in the movement ledger and removed from the current
-        balance table. Locations explicitly present with quantity 0 are retained
-        as the material's current location. Other SKUs not present in the file are
-        not modified.
-
-        Accept both legacy 4-tuples (sku, name, location, qty) and new 5-tuples
-        (sku, name, specification, location, qty).
+        Accept legacy 4-tuples (sku, name, location, qty) and 5-tuples
+        (sku, name, specification, location, qty). Zero quantities are retained.
         """
         stamp = now_text()
         parsed: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
-        groups: dict[str, list[dict[str, Any]]] = {}
+        seen_skus: set[str] = set()
+        locations_by_sku: dict[str, str] = {}
 
-        # Validate and normalize the whole workbook before writing anything.
         for item in items:
             if len(item) == 4:
                 sku, description, location, target_quantity = item
@@ -458,162 +640,116 @@ class WarehouseDB:
                 specification_provided = True
             else:
                 raise ValueError("库存导入数据格式错误。")
-
             sku = normalize_sku(sku)
             description = str(description or "").strip()
             specification = str(specification or "").strip()
             location = str(location or "").strip()
-            try:
-                target_quantity = quantity_decimal(target_quantity)
-            except ValueError as exc:
-                raise ValueError(f"库存快照数量格式错误：{exc}") from exc
+            target = quantity_decimal(target_quantity)
             if not sku or not description or not location:
                 raise ValueError("导入数据的物料号、物料名称、库位不能为空。")
-            if target_quantity < ZERO_QUANTITY:
+            if target < ZERO_QUANTITY:
                 raise ValueError("库存快照数量必须为非负数。")
-
-            # SKU matching is case-insensitive when a unique existing material
-            # exists, so use the same key for grouping imported location rows.
             group_key = sku.casefold()
-            duplicate_key = (group_key, location.casefold())
-            if duplicate_key in seen:
-                raise ValueError(f"同一物料号+库位在导入文件中重复：{sku} / {location}")
-            seen.add(duplicate_key)
-            record = {
-                "group_key": group_key,
-                "sku": sku,
-                "description": description,
-                "specification": specification,
-                "specification_provided": specification_provided,
-                "location": location,
-                "target_quantity": float(target_quantity),
-            }
-            parsed.append(record)
-            groups.setdefault(group_key, []).append(record)
+            previous_location = locations_by_sku.setdefault(group_key, location)
+            if previous_location.casefold() != location.casefold():
+                raise ValueError(f"同一物料只能设置一个当前库位：{sku}（{previous_location} / {location}）")
+            if group_key in seen_skus:
+                raise ValueError(f"同一物料号在库存快照中只能出现一次：{sku}")
+            seen_skus.add(group_key)
+            parsed.append({
+                "group_key": group_key, "sku": sku, "description": description,
+                "specification": specification, "specification_provided": specification_provided,
+                "location": location, "target": target,
+            })
 
-        results_by_key: dict[tuple[str, str], tuple[float, float]] = {}
+        if not parsed:
+            raise ValueError("没有可导入的数据行。")
+
+        results: dict[str, tuple[float, float]] = {}
         with self.connect() as conn:
-            for group_key, records in groups.items():
-                first = records[0]
-                row = _find_material_row(conn, first["sku"])
+            for record in parsed:
+                row = _find_material_row(conn, record["sku"])
                 if row:
                     actual_sku = row["sku"]
-                    if any(r["specification_provided"] for r in records):
-                        # Prefer the last explicit specification in the file.
-                        spec_record = next(r for r in reversed(records) if r["specification_provided"])
-                        specification = spec_record["specification"]
-                        conn.execute(
-                            "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
-                            (first["description"], specification, stamp, actual_sku),
-                        )
-                    else:
-                        specification = row["specification"]
-                        conn.execute(
-                            "UPDATE materials SET description=?, updated_at=? WHERE sku=?",
-                            (first["description"], stamp, actual_sku),
-                        )
+                    spec = record["specification"] if record["specification_provided"] else row["specification"]
+                    conn.execute(
+                        "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
+                        (record["description"], spec, stamp, actual_sku),
+                    )
                 else:
-                    actual_sku = first["sku"]
-                    specification = first["specification"] if first["specification_provided"] else ""
+                    actual_sku = record["sku"]
+                    spec = record["specification"] if record["specification_provided"] else ""
                     conn.execute(
                         "INSERT INTO materials(sku, description, specification, created_at, updated_at) VALUES(?,?,?,?,?)",
-                        (actual_sku, first["description"], specification, stamp, stamp),
+                        (actual_sku, record["description"], spec, stamp, stamp),
                     )
 
-                description = first["description"]
-                incoming_locations = {r["location"] for r in records}
-                existing_balances = conn.execute(
-                    "SELECT location, quantity FROM stock_balances WHERE sku=?",
-                    (actual_sku,),
-                ).fetchall()
+                old = conn.execute(
+                    "SELECT location, quantity FROM stock_balances WHERE sku=?", (actual_sku,)
+                ).fetchone()
+                old_total = _stored_quantity(old["quantity"]) if old else ZERO_QUANTITY
+                old_location = str(old["location"]) if old else ""
+                target_location = record["location"]
 
-                # A newly imported location replaces old location metadata for
-                # this SKU. Retain historical movements, but clear omitted
-                # current balance rows (including positive stock, with an audit log).
-                for old in existing_balances:
-                    old_location = old["location"]
-                    if old_location in incoming_locations:
-                        continue
-                    before_decimal = _stored_quantity(old["quantity"])
-                    before = float(before_decimal)
-                    if before_decimal != ZERO_QUANTITY:
-                        conn.execute(
-                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "导入调整", abs(before), -before,
-                             before, 0.0, old_location, stamp, operator,
-                             f"{note}；库位已按本次导入清除", stamp),
-                        )
+                if old and old_location.casefold() != target_location.casefold() and old_total > ZERO_QUANTITY:
+                    old_qty = float(old_total)
                     conn.execute(
-                        "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                        (actual_sku, old_location),
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (actual_sku, record["description"], spec, "库位调整", old_qty, -old_qty,
+                         old_qty, 0.0, old_location, stamp, operator,
+                         f"{note}；当前库位转移至 {target_location}", stamp),
+                    )
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (actual_sku, record["description"], spec, "库位调整", old_qty, old_qty,
+                         0.0, old_qty, target_location, stamp, operator,
+                         f"{note}；接收原库位转入库存", stamp),
                     )
 
-                for record in records:
-                    location = record["location"]
-                    after_decimal = _stored_quantity(record["target_quantity"])
-                    balance_row = conn.execute(
-                        "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
-                        (actual_sku, location),
-                    ).fetchone()
-                    before_decimal = _stored_quantity(balance_row[0]) if balance_row else ZERO_QUANTITY
-                    after = float(after_decimal)
-                    before = float(before_decimal)
-                    delta = float(after_decimal - before_decimal)
-                    if after_decimal > ZERO_QUANTITY:
-                        conn.execute(
-                            "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                            "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                            (actual_sku, location, after, stamp),
-                        )
-                    else:
-                        conn.execute(
-                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                            (actual_sku, location),
-                        )
-                    if delta != 0.0:
-                        conn.execute(
-                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "导入调整", abs(delta), delta, before, after,
-                             location, stamp, operator, note, stamp),
-                        )
-                    if after_decimal == ZERO_QUANTITY:
-                        conn.execute(
-                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "库位调整", 0.0, 0.0, 0.0, 0.0,
-                             location, stamp, operator, f"{note}；无库存，仅记录当前推荐库位", stamp),
-                        )
-                    results_by_key[(group_key, location)] = (before, after)
+                target_after = record["target"]
+                delta = target_after - old_total
+                conn.execute("DELETE FROM stock_balances WHERE sku=?", (actual_sku,))
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                    (actual_sku, target_location, float(target_after), stamp),
+                )
+                if delta != ZERO_QUANTITY:
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (actual_sku, record["description"], spec, "导入调整", float(abs(delta)), float(delta),
+                         float(old_total), float(target_after), target_location, stamp, operator, note, stamp),
+                    )
+                elif target_after == ZERO_QUANTITY and (not old or old_location.casefold() != target_location.casefold()):
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (actual_sku, record["description"], spec, "库位调整", 0.0, 0.0, 0.0, 0.0,
+                         target_location, stamp, operator, f"{note}；无库存，保留当前推荐库位", stamp),
+                    )
+                results[record["group_key"]] = (float(old_total), float(target_after))
 
-        return [results_by_key[(r["group_key"], r["location"])] for r in parsed]
+        return [results[record["group_key"]] for record in parsed]
 
     def import_stock_additions(
         self, items: Iterable[tuple],
         operator: str = "Excel导入", note: str = "Excel 导入（数量累加，库位按最新值更新）"
     ) -> list[tuple[float, float]]:
-        """Import additive quantities while replacing the current location list.
+        """Add imported quantities and replace each material's single current location.
 
-        Each imported quantity is an increment, not a target balance. A zero
-        quantity therefore leaves stock unchanged. For each SKU in the workbook,
-        the listed locations become its latest/current location list. Existing
-        balances at locations omitted from that list are transferred (not written
-        off) to the first listed location for that SKU. Balances at locations
-        that remain listed are preserved. Other SKUs are untouched.
-
-        Accept both legacy 4-tuples (sku, name, location, qty) and new 5-tuples
-        (sku, name, specification, location, qty).
+        One material may appear only once in the workbook. Existing stock is
+        transferred, never written off. A zero increment still retains location.
         """
         stamp = now_text()
         parsed: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
-        groups: dict[str, list[dict[str, Any]]] = {}
+        seen_skus: set[str] = set()
 
-        # Validate the entire workbook before opening the write transaction.
         for item in items:
             if len(item) == 4:
                 sku, description, location, add_quantity = item
@@ -624,202 +760,128 @@ class WarehouseDB:
                 specification_provided = True
             else:
                 raise ValueError("库存导入数据格式错误。")
-
             sku = normalize_sku(sku)
             description = str(description or "").strip()
             specification = str(specification or "").strip()
             location = str(location or "").strip()
-            try:
-                add_quantity = quantity_decimal(add_quantity)
-            except ValueError as exc:
-                raise ValueError(f"导入数量格式错误：{exc}") from exc
+            add_qty = quantity_decimal(add_quantity)
             if not sku or not description or not location:
                 raise ValueError("导入数据的物料号、物料名称、库位不能为空。")
-            if add_quantity < ZERO_QUANTITY:
+            if add_qty < ZERO_QUANTITY:
                 raise ValueError("导入数量必须为非负数。")
-
-            group_key = sku.casefold()
-            duplicate_key = (group_key, location.casefold())
-            if duplicate_key in seen:
-                raise ValueError(f"同一物料号+库位在导入文件中重复：{sku} / {location}")
-            seen.add(duplicate_key)
-            record = {
-                "group_key": group_key,
-                "sku": sku,
-                "description": description,
-                "specification": specification,
-                "specification_provided": specification_provided,
-                "location": location,
-                "location_key": location.casefold(),
-                "add_quantity": float(add_quantity),
-            }
-            parsed.append(record)
-            groups.setdefault(group_key, []).append(record)
+            key = sku.casefold()
+            if key in seen_skus:
+                raise ValueError(f"同一物料在导入文件中只能出现一次：{sku}")
+            seen_skus.add(key)
+            parsed.append({
+                "sku": sku, "key": key, "description": description,
+                "specification": specification, "specification_provided": specification_provided,
+                "location": location, "add_qty": add_qty,
+            })
 
         if not parsed:
             raise ValueError("没有可导入的数据行。")
 
-        results_by_key: dict[tuple[str, str], tuple[float, float]] = {}
+        results: dict[str, tuple[float, float]] = {}
         with self.connect() as conn:
-            for group_key, records in groups.items():
-                first = records[0]
-                row = _find_material_row(conn, first["sku"])
-                if row:
-                    actual_sku = row["sku"]
-                    if any(r["specification_provided"] for r in records):
-                        spec_record = next(r for r in reversed(records) if r["specification_provided"])
-                        specification = spec_record["specification"]
-                        conn.execute(
-                            "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
-                            (first["description"], specification, stamp, actual_sku),
-                        )
-                    else:
-                        specification = row["specification"]
-                        conn.execute(
-                            "UPDATE materials SET description=?, updated_at=? WHERE sku=?",
-                            (first["description"], stamp, actual_sku),
-                        )
+            for record in parsed:
+                material = _find_material_row(conn, record["sku"])
+                if material:
+                    actual_sku = material["sku"]
+                    spec = (
+                        record["specification"] if record["specification_provided"]
+                        else material["specification"]
+                    )
+                    conn.execute(
+                        "UPDATE materials SET description=?, specification=?, updated_at=? WHERE sku=?",
+                        (record["description"], spec, stamp, actual_sku),
+                    )
                 else:
-                    actual_sku = first["sku"]
-                    specification = first["specification"] if first["specification_provided"] else ""
+                    actual_sku = record["sku"]
+                    spec = record["specification"] if record["specification_provided"] else ""
                     conn.execute(
                         "INSERT INTO materials(sku, description, specification, created_at, updated_at) VALUES(?,?,?,?,?)",
-                        (actual_sku, first["description"], specification, stamp, stamp),
+                        (actual_sku, record["description"], spec, stamp, stamp),
                     )
 
-                description = first["description"]
-                target_by_key = {r["location_key"]: r for r in records}
-                existing = conn.execute(
-                    "SELECT location, quantity FROM stock_balances WHERE sku=? ORDER BY location",
-                    (actual_sku,),
-                ).fetchall()
+                old = conn.execute(
+                    "SELECT location, quantity FROM stock_balances WHERE sku=?", (actual_sku,)
+                ).fetchone()
+                before = _stored_quantity(old["quantity"]) if old else ZERO_QUANTITY
+                old_location = str(old["location"]) if old else ""
+                destination = record["location"]
 
-                # Preserve balances for locations that remain in the new list.
-                # A case-only rename updates the displayed/current location name.
-                retained_keys: set[str] = set()
-                obsolete: list[tuple[str, Decimal]] = []
-                for old in existing:
-                    old_location = old["location"]
-                    old_key = old_location.casefold()
-                    target = target_by_key.get(old_key)
-                    old_qty = _stored_quantity(old["quantity"])
-                    if old_qty == ZERO_QUANTITY:
-                        # Empty rows are stale metadata, never active stock locations.
-                        conn.execute(
-                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                            (actual_sku, old_location),
-                        )
-                        continue
-                    if target is None:
-                        obsolete.append((old_location, old_qty))
-                    else:
-                        retained_keys.add(old_key)
-                        new_location = target["location"]
-                        if new_location != old_location:
-                            conn.execute(
-                                "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=? AND location=?",
-                                (new_location, stamp, actual_sku, old_location),
-                            )
-
-                # Omitted old locations are a location move, not a stock issue.
-                # Move their combined on-hand balance to the first incoming row.
-                moved_total_decimal = sum((qty for _, qty in obsolete), ZERO_QUANTITY)
-                moved_total = float(moved_total_decimal)
-                receiving_location = records[0]["location"]
-                for old_location, old_qty in obsolete:
-                    conn.execute(
-                        "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                        (actual_sku, old_location),
-                    )
-                    if old_qty != ZERO_QUANTITY:
+                if old and old_location.casefold() != destination.casefold():
+                    if before > ZERO_QUANTITY:
+                        old_qty = float(before)
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                             "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "库位调整", float(abs(old_qty)), float(-old_qty),
-                             float(old_qty), 0.0, old_location, stamp, operator,
-                             f"{note}；原库位库存转移至 {receiving_location}", stamp),
+                            (actual_sku, record["description"], spec, "库位调整", old_qty, -old_qty,
+                             old_qty, 0.0, old_location, stamp, operator,
+                             f"{note}；库存从 {old_location} 转移至 {destination}", stamp),
                         )
-
-                if moved_total > 1e-9:
-                    dest_row = conn.execute(
-                        "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
-                        (actual_sku, receiving_location),
-                    ).fetchone()
-                    before_move_decimal = _stored_quantity(dest_row[0]) if dest_row else ZERO_QUANTITY
-                    after_move_decimal = before_move_decimal + moved_total_decimal
-                    before_move = float(before_move_decimal)
-                    after_move = float(after_move_decimal)
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, record["description"], spec, "库位调整", old_qty, old_qty,
+                             0.0, old_qty, destination, stamp, operator,
+                             f"{note}；接收原库位转入库存", stamp),
+                        )
                     conn.execute(
-                        "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                        (actual_sku, receiving_location, after_move, stamp),
+                        "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=?",
+                        (destination, stamp, actual_sku),
                     )
+                elif old and old_location != destination:
+                    conn.execute(
+                        "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=?",
+                        (destination, stamp, actual_sku),
+                    )
+
+                after = before + record["add_qty"]
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(sku) DO UPDATE SET location=excluded.location, "
+                    "quantity=excluded.quantity, updated_at=excluded.updated_at",
+                    (actual_sku, destination, float(after), stamp),
+                )
+                if record["add_qty"] > ZERO_QUANTITY:
+                    delta = record["add_qty"]
                     conn.execute(
                         "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                         "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (actual_sku, description, specification, "库位调整", moved_total, moved_total,
-                         before_move, after_move, receiving_location, stamp, operator,
-                         f"{note}；接收原库位转入库存", stamp),
+                        (actual_sku, record["description"], spec, "导入调整", float(delta), float(delta),
+                         float(before), float(after), destination, stamp, operator, note, stamp),
                     )
+                elif after == ZERO_QUANTITY:
+                    conn.execute(
+                        "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                        "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (actual_sku, record["description"], spec, "库位调整", 0.0, 0.0, 0.0, 0.0,
+                         destination, stamp, operator, f"{note}；无库存，保留当前推荐库位", stamp),
+                    )
+                results[record["key"]] = (float(before), float(after))
 
-                # Imported quantity is additive. A zero quantity only updates the
-                # location/material metadata and never resets current stock.
-                for record in records:
-                    location = record["location"]
-                    balance_row = conn.execute(
-                        "SELECT quantity FROM stock_balances WHERE sku=? AND location=?",
-                        (actual_sku, location),
-                    ).fetchone()
-                    before_decimal = _stored_quantity(balance_row[0]) if balance_row else ZERO_QUANTITY
-                    delta_decimal = quantity_decimal(record["add_quantity"])
-                    after_decimal = before_decimal + delta_decimal
-                    before = float(before_decimal)
-                    delta = float(delta_decimal)
-                    after = float(after_decimal)
-                    if after_decimal > ZERO_QUANTITY:
-                        conn.execute(
-                            "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                            "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                            (actual_sku, location, after, stamp),
-                        )
-                    else:
-                        conn.execute(
-                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
-                            (actual_sku, location),
-                        )
-                    if delta > 0.0:
-                        conn.execute(
-                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "导入调整", delta, delta, before, after,
-                             location, stamp, operator, note, stamp),
-                        )
-                    if after_decimal == ZERO_QUANTITY:
-                        conn.execute(
-                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (actual_sku, description, specification, "库位调整", 0.0, 0.0, 0.0, 0.0,
-                             location, stamp, operator, f"{note}；无库存，仅记录当前推荐库位", stamp),
-                        )
-                    results_by_key[(group_key, record["location_key"])] = (before, after)
-
-        return [results_by_key[(r["group_key"], r["location_key"])] for r in parsed]
+        return [results[record["key"]] for record in parsed]
 
     def list_inventory(self, keyword: str = "") -> list[dict[str, Any]]:
+        """Return one row per material, including zero-stock materials."""
         kw = f"%{str(keyword or '').strip()}%"
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT b.sku, m.description, m.specification, b.location, b.quantity, b.updated_at "
-                "FROM stock_balances b JOIN materials m ON m.sku=b.sku "
-                "WHERE b.quantity > 0 AND (b.sku LIKE ? OR m.description LIKE ? OR m.specification LIKE ? OR b.location LIKE ?) "
-                "ORDER BY b.sku, b.location",
+                "SELECT m.sku, m.description, m.specification, "
+                "COALESCE(b.location, '') AS location, COALESCE(b.quantity, 0) AS quantity, "
+                "COALESCE(b.updated_at, m.updated_at) AS updated_at "
+                "FROM materials m LEFT JOIN stock_balances b ON b.sku=m.sku "
+                "WHERE m.sku LIKE ? OR m.description LIKE ? OR m.specification LIKE ? "
+                "OR COALESCE(b.location, '') LIKE ? ORDER BY m.sku",
                 (kw, kw, kw, kw),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [dict(row) for row in rows]
 
     def list_movements(
         self, sku: str = "", movement_type: str = "全部",
