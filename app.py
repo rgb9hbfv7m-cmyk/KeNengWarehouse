@@ -164,15 +164,16 @@ class WarehouseApp(tk.Tk):
             widgets["description"].insert(0, material["description"])
             widgets["specification"].delete(0, tk.END)
             widgets["specification"].insert(0, material.get("specification", ""))
-            locations = self.db.list_locations(sku, only_positive=True)
+            # Inbound also reads the remembered zero-stock location; outbound
+            # remains restricted to locations that currently contain stock.
+            locations = self.db.list_locations(
+                sku, only_positive=(movement_type == "出库")
+            )
             widgets["location"]["values"] = locations
-            if movement_type == "出库":
-                if len(locations) == 1:
-                    widgets["location"].set(locations[0])
-                elif widgets["location"].get() not in locations:
-                    widgets["location"].set("")
-            elif len(locations) == 1 and not widgets["location"].get():
+            if len(locations) == 1:
                 widgets["location"].set(locations[0])
+            elif widgets["location"].get() not in locations:
+                widgets["location"].set("")
             if not quiet:
                 self.status_var.set(f"已识别物料：{sku} - {material['description']}")
         elif movement_type == "入库":
