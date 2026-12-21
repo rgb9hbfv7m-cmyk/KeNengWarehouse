@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 QUANTITY_CENT = Decimal("0.01")
 ZERO_QUANTITY = Decimal("0.00")
-QUANTITY_SCHEMA_VERSION = 1
+QUANTITY_SCHEMA_VERSION = 2
 
 
 def quantity_decimal(value: Any) -> Decimal:
@@ -179,6 +179,10 @@ class WarehouseDB:
                     "OR balance_before != ROUND(balance_before, 2) "
                     "OR balance_after != ROUND(balance_after, 2)"
                 )
+                # A zero-balance row is not an active stock location. Keep the
+                # location in the movement ledger, but remove the empty balance
+                # row so old locations do not remain in inventory queries.
+                conn.execute("DELETE FROM stock_balances WHERE quantity <= 0")
                 conn.execute(f"PRAGMA user_version = {QUANTITY_SCHEMA_VERSION}")
 
     def get_material(self, sku: str) -> dict[str, Any] | None:
@@ -221,7 +225,7 @@ class WarehouseDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def list_locations(self, sku: str | None = None, only_positive: bool = False) -> list[str]:
+    def list_locations(self, sku: str | None = None, only_positive: bool = True) -> list[str]:
         sql = "SELECT DISTINCT location FROM stock_balances"
         args: list[Any] = []
         clauses = []
@@ -306,11 +310,17 @@ class WarehouseDB:
                     f"库位 {location} 库存不足：当前 {format_quantity(before_decimal)}，本次出库 {format_quantity(qty)}。"
                 )
             before, delta, after = float(before_decimal), float(delta_decimal), float(after_decimal)
-            conn.execute(
-                "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                (actual_sku, location, after, stamp),
-            )
+            if after_decimal == ZERO_QUANTITY:
+                conn.execute(
+                    "DELETE FROM stock_balances WHERE sku=? AND location=?",
+                    (actual_sku, location),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
+                    (actual_sku, location, after, stamp),
+                )
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -373,6 +383,8 @@ class WarehouseDB:
                 old_location = str(row["location"])
                 if old_location.casefold() == destination_key:
                     continue
+                if old_quantity_decimal == ZERO_QUANTITY:
+                    continue
                 old_quantity = float(old_quantity_decimal)
                 conn.execute(
                     "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
@@ -386,10 +398,11 @@ class WarehouseDB:
             destination_before = float(destination_before_decimal)
             moved_total = float(moved_total_decimal)
             conn.execute("DELETE FROM stock_balances WHERE sku=?", (actual_sku,))
-            conn.execute(
-                "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
-                (actual_sku, location, total_before, stamp),
-            )
+            if total_before_decimal > ZERO_QUANTITY:
+                conn.execute(
+                    "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
+                    (actual_sku, location, total_before, stamp),
+                )
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
                 "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
@@ -544,11 +557,17 @@ class WarehouseDB:
                     after = float(after_decimal)
                     before = float(before_decimal)
                     delta = float(after_decimal - before_decimal)
-                    conn.execute(
-                        "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                        (actual_sku, location, after, stamp),
-                    )
+                    if after_decimal > ZERO_QUANTITY:
+                        conn.execute(
+                            "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
+                            (actual_sku, location, after, stamp),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
+                            (actual_sku, location),
+                        )
                     if delta != 0.0:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
@@ -556,6 +575,14 @@ class WarehouseDB:
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (actual_sku, description, specification, "导入调整", abs(delta), delta, before, after,
                              location, stamp, operator, note, stamp),
+                        )
+                    if after_decimal == ZERO_QUANTITY:
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, description, specification, "库位调整", 0.0, 0.0, 0.0, 0.0,
+                             location, stamp, operator, f"{note}；无库存，仅记录当前推荐库位", stamp),
                         )
                     results_by_key[(group_key, location)] = (before, after)
 
@@ -672,6 +699,13 @@ class WarehouseDB:
                     old_key = old_location.casefold()
                     target = target_by_key.get(old_key)
                     old_qty = _stored_quantity(old["quantity"])
+                    if old_qty == ZERO_QUANTITY:
+                        # Empty rows are stale metadata, never active stock locations.
+                        conn.execute(
+                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
+                            (actual_sku, old_location),
+                        )
+                        continue
                     if target is None:
                         obsolete.append((old_location, old_qty))
                     else:
@@ -740,13 +774,17 @@ class WarehouseDB:
                     before = float(before_decimal)
                     delta = float(delta_decimal)
                     after = float(after_decimal)
-                    # Keep an explicit zero-balance row so a location can be
-                    # updated to a new value even when the imported quantity is 0.
-                    conn.execute(
-                        "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
-                        (actual_sku, location, after, stamp),
-                    )
+                    if after_decimal > ZERO_QUANTITY:
+                        conn.execute(
+                            "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(sku, location) DO UPDATE SET quantity=excluded.quantity, updated_at=excluded.updated_at",
+                            (actual_sku, location, after, stamp),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM stock_balances WHERE sku=? AND location=?",
+                            (actual_sku, location),
+                        )
                     if delta > 0.0:
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
@@ -754,6 +792,14 @@ class WarehouseDB:
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (actual_sku, description, specification, "导入调整", delta, delta, before, after,
                              location, stamp, operator, note, stamp),
+                        )
+                    if after_decimal == ZERO_QUANTITY:
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, description, specification, "库位调整", 0.0, 0.0, 0.0, 0.0,
+                             location, stamp, operator, f"{note}；无库存，仅记录当前推荐库位", stamp),
                         )
                     results_by_key[(group_key, record["location_key"])] = (before, after)
 
@@ -765,7 +811,7 @@ class WarehouseDB:
             rows = conn.execute(
                 "SELECT b.sku, m.description, m.specification, b.location, b.quantity, b.updated_at "
                 "FROM stock_balances b JOIN materials m ON m.sku=b.sku "
-                "WHERE b.sku LIKE ? OR m.description LIKE ? OR m.specification LIKE ? OR b.location LIKE ? "
+                "WHERE b.quantity > 0 AND (b.sku LIKE ? OR m.description LIKE ? OR m.specification LIKE ? OR b.location LIKE ?) "
                 "ORDER BY b.sku, b.location",
                 (kw, kw, kw, kw),
             ).fetchall()
@@ -805,7 +851,9 @@ class WarehouseDB:
                 (_stored_quantity(row[0]) for row in conn.execute("SELECT quantity FROM stock_balances")),
                 ZERO_QUANTITY,
             )
-            location_count = conn.execute("SELECT COUNT(DISTINCT location) FROM stock_balances").fetchone()[0]
+            location_count = conn.execute(
+                "SELECT COUNT(DISTINCT location) FROM stock_balances WHERE quantity > 0"
+            ).fetchone()[0]
             movement_count = conn.execute("SELECT COUNT(*) FROM movements").fetchone()[0]
             recent = conn.execute("SELECT * FROM movements ORDER BY id DESC LIMIT 8").fetchall()
             return {
