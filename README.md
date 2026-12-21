@@ -1,8 +1,17 @@
-# 科能仓库管理系统 V3.2.1
+# 科能仓库管理系统 V3.2.2
 
 Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python、Tkinter、Flask、SQLite；扫码识别优先在手机本机执行，兼容回退由仓库电脑本地 ZXing-C++ 完成。
 
-## V3.2.1 更新
+## V3.2.2 更新
+
+- 零库存物料不再从当前余额表删除：出库后归零仍保留一条 quantity=0 的记录，并保存该物料的当前/推荐库位。
+- 每个物料号只保留一条物料档案和一条当前库位余额记录；库位调整、扫码入库及 Excel 导入都会覆盖当前库位，不再形成多个有效库位。
+- 零库存物料再次扫码入库时，电脑端和手机端优先带出上次保存的库位；可以手动更改，若更改则先迁移原有库存并保留调整流水。
+- 库存查询和 Excel 当前库存页显示零库存物料及其记忆库位；手机当前库存明细仍只显示正库存数量。
+- 首次升级会合并旧数据库中的重复物料/库位余额，并根据历史流水恢复 V3.2.1 曾删除的零库存库位；正库存余额按规则汇总，历史流水不删除。
+- Excel 导入中每个物料号只能出现一次且只能指定一个库位；数量仍采用累加模式，0 表示不增加数量但会保留当前库位。
+
+## V3.2.1 更新（兼容基线）
 
 - 清理无效零库存库位：完全出库后删除该库位的当前库存余额行，不再在库存查询中显示 0.00 的旧库位。
 - 首次升级时清理旧数据库中所有零库存余额行；历史出入库流水保留，最新推荐库位仍从流水记录中获取。
@@ -27,7 +36,7 @@ Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python
 
 1. 将源码解压到英文路径，例如 `D:\KeNengWarehouse`。
 2. 双击 `build_windows_release.bat`。脚本自动创建 `.build_venv`、安装 requirements 和 PyInstaller，并使用 `warehouse_build.spec` 打包。
-3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.2.1.zip`。
+3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.2.2.zip`。
 4. 发行采用 PyInstaller onedir：`KeNengWarehouse.exe` 必须与 `_internal` 文件夹一起分发，不能只复制 EXE。
 
 ## 日常使用与升级
