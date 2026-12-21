@@ -193,6 +193,16 @@ class WarehouseDBTests(unittest.TestCase):
                 "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
                 ("a009", "LOC-B", 2, "2026-12-02"),
             )
+            # Make the duplicate material the newest record and give it a
+            # matching latest movement so migration can select its location.
+            conn.execute("UPDATE materials SET updated_at=? WHERE sku=?", ("9999-12-02", "a009"))
+            conn.execute(
+                "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, "
+                "delta_qty, balance_before, balance_after, location, occurred_at, operator, note, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("a009", "重复物料", "SPEC-2", "库位调整", 0, 0, 0, 0,
+                 "LOC-B", "2026-12-02 10:00:00", "测试", "迁移位置测试", "2026-12-02 10:00:00"),
+            )
             conn.execute("PRAGMA user_version=2")
 
         reopened = WarehouseDB(self.db_path)
