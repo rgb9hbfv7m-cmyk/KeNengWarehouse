@@ -2,6 +2,13 @@
 
 Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python、Tkinter、Flask、SQLite；扫码识别优先在手机本机执行，兼容回退由仓库电脑本地 ZXing-C++ 完成。
 
+## 文档导航
+
+- [开发与运行逻辑说明](docs/DEVELOPMENT_AND_RUNTIME.md)：整体架构、启动时序、手机 API、扫码流程、数据库结构、库存规则、迁移、Excel、构建和测试。
+- [CHANGELOG](CHANGELOG.md)：各版本用户可见更新。
+- [tests/](tests/)：自动化回归测试。
+- [.github/workflows/](.github/workflows/)：自动测试与 Windows 预览构建。
+
 ## V3.2.2 更新
 
 - 零库存物料不再从当前余额表删除：出库后归零仍保留一条 quantity=0 的记录，并保存该物料的当前/推荐库位。
@@ -46,8 +53,6 @@ Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python
 - iPhone 首次使用需下载并安装描述文件，并在“设置 > 通用 > 关于本机 > 证书信任设置”开启根证书完全信任。
 - 升级前退出程序，备份并保留整个 `data` 文件夹（包括 `data\warehouse.db` 和 `data\tls`）。不要把 CA/服务器私钥分享给其他人。
 - 服务仅供可信任局域网使用；不要配置公网端口映射。HTTPS 业务端口 5000–5010，HTTP 证书引导端口 5100–5110。
-
-详细手机配置、扫码和网络说明见本文件后续章节及 `docs/`（如有）。
 
 ## 源码运行
 
