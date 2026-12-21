@@ -115,6 +115,7 @@ def test_legacy_database_quantity_precision_is_migrated_once(tmp_path):
         INSERT INTO stock_balances VALUES ('QTY-06', 'OLD-ZERO', 0, '2026-01-01');
         INSERT INTO movements (sku, description_snapshot, movement_type, quantity, delta_qty, balance_before, balance_after, location, occurred_at, created_at)
         VALUES ('QTY-06', '旧数据', '入库', 1.236, 1.236, 0, 1.236, 'A-01', '2026-01-01', '2026-01-01');
+        PRAGMA user_version = 1;
     """)
     conn.commit()
     conn.close()
