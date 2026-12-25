@@ -214,26 +214,27 @@ class WarehouseDBTests(unittest.TestCase):
         self.assertEqual(reopened.get_material("A009")["description"], "重复物料")
 
 
-    def test_reverse_inbound_restores_stock_and_keeps_audit_history(self):
+    def test_reverse_inbound_updates_stock_in_place_without_new_movement(self):
         self.db.record_movement("REV-IN", "入库", 5, "R-01", "2026-12-24 09:00:00", description="撤销入库测试")
         original = self.db.list_movements(sku="REV-IN")[0]
+        before_count = len(self.db.list_movements(sku="REV-IN"))
 
         result = self.db.reverse_movements([original["id"]], operator="电脑端", reason="误入库")
 
         self.assertEqual(result["selected_count"], 1)
+        self.assertEqual(result["reversed_count"], 1)
         self.assertEqual(self.db.get_balance("REV-IN", "R-01"), 0)
         rows = self.db.list_movements(sku="REV-IN")
+        self.assertEqual(len(rows), before_count)
+        self.assertEqual([row["movement_type"] for row in rows], ["入库"])
         source = next(row for row in rows if row["id"] == original["id"])
-        reversal = next(row for row in rows if row["movement_type"] == "撤销")
         self.assertTrue(source["reversed_at"])
         self.assertEqual(source["reversed_by"], "电脑端")
-        self.assertEqual(reversal["reversal_of_id"], original["id"])
-        self.assertEqual(reversal["delta_qty"], -5)
-        self.assertIn("误入库", reversal["note"])
+        self.assertEqual(source["reversal_reason"], "误入库")
         with self.assertRaisesRegex(ValueError, "已经撤销"):
             self.db.reverse_movements([original["id"]], reason="重复撤销")
 
-    def test_reverse_outbound_restores_previous_stock(self):
+    def test_reverse_outbound_adds_quantity_back_to_current_stock(self):
         self.db.record_movement("REV-OUT", "入库", 10, "R-02", "2026-12-24 10:00:00", description="撤销出库测试")
         self.db.record_movement("REV-OUT", "出库", 3, "R-02", "2026-12-24 10:01:00")
         outbound = next(row for row in self.db.list_movements(sku="REV-OUT") if row["movement_type"] == "出库")
@@ -243,59 +244,90 @@ class WarehouseDBTests(unittest.TestCase):
         self.assertEqual(self.db.get_balance("REV-OUT", "R-02"), 10)
         source = next(row for row in self.db.list_movements(sku="REV-OUT") if row["id"] == outbound["id"])
         self.assertTrue(source["reversed_at"])
+        self.assertEqual(source["reversal_reason"], "误出库")
+        self.assertEqual(len(self.db.list_movements(sku="REV-OUT")), 2)
 
-    def test_batch_reverse_latest_inbound_and_outbound_for_same_material(self):
-        self.db.record_movement("REV-BATCH", "入库", 10, "R-03", "2026-12-24 11:00:00", description="批量撤销测试")
-        self.db.record_movement("REV-BATCH", "出库", 4, "R-03", "2026-12-24 11:01:00")
+    def test_can_reverse_older_inbound_after_later_movements_and_keep_current_location(self):
+        self.db.record_movement("REV-OLD-IN", "入库", 10, "OLD-LOC", "2026-12-24 11:00:00", description="较早入库")
+        older = next(row for row in self.db.list_movements(sku="REV-OLD-IN") if row["movement_type"] == "入库")
+        self.db.record_movement("REV-OLD-IN", "入库", 5, "NEW-LOC", "2026-12-24 11:01:00")
+        self.db.record_movement("REV-OLD-IN", "出库", 3, "NEW-LOC", "2026-12-24 11:02:00")
+        before_count = len(self.db.list_movements(sku="REV-OLD-IN"))
+
+        self.db.reverse_movements([older["id"]], reason="较早入库录入错误")
+
+        self.assertEqual(self.db.get_balance("REV-OLD-IN", "NEW-LOC"), 2)
+        self.assertEqual(self.db.get_preferred_location("REV-OLD-IN"), "NEW-LOC")
+        self.assertEqual(len(self.db.list_movements(sku="REV-OLD-IN")), before_count)
+        source = next(row for row in self.db.list_movements(sku="REV-OLD-IN") if row["id"] == older["id"])
+        self.assertTrue(source["reversed_at"])
+
+    def test_can_reverse_older_outbound_after_later_movements(self):
+        self.db.record_movement("REV-OLD-OUT", "入库", 10, "R-04", "2026-12-24 12:00:00", description="较早出库测试")
+        self.db.record_movement("REV-OLD-OUT", "出库", 3, "R-04", "2026-12-24 12:01:00")
+        older_outbound = next(row for row in self.db.list_movements(sku="REV-OLD-OUT") if row["movement_type"] == "出库")
+        self.db.record_movement("REV-OLD-OUT", "出库", 2, "R-04", "2026-12-24 12:02:00")
+
+        self.db.reverse_movements([older_outbound["id"]], reason="较早出库录入错误")
+
+        self.assertEqual(self.db.get_balance("REV-OLD-OUT", "R-04"), 8)
+        self.assertTrue(next(
+            row for row in self.db.list_movements(sku="REV-OLD-OUT")
+            if row["id"] == older_outbound["id"]
+        )["reversed_at"])
+
+    def test_batch_reverse_aggregates_selected_rows_without_adding_rows(self):
+        self.db.record_movement("REV-BATCH", "入库", 10, "R-03", "2026-12-24 13:00:00", description="批量撤销测试")
+        self.db.record_movement("REV-BATCH", "出库", 4, "R-03", "2026-12-24 13:01:00")
         rows = self.db.list_movements(sku="REV-BATCH")
         selected_ids = [row["id"] for row in rows if row["movement_type"] in ("入库", "出库")]
+        before_count = len(rows)
 
         result = self.db.reverse_movements(selected_ids, reason="连续误操作批量撤销")
 
         self.assertEqual(result["selected_count"], 2)
         self.assertEqual(result["reversed_count"], 2)
         self.assertEqual(self.db.get_balance("REV-BATCH", "R-03"), 0)
-        self.assertEqual(len([row for row in self.db.list_movements(sku="REV-BATCH") if row["movement_type"] == "撤销"]), 2)
+        self.assertEqual(len(self.db.list_movements(sku="REV-BATCH")), before_count)
+        self.assertEqual(
+            len([row for row in self.db.list_movements(sku="REV-BATCH") if row["movement_type"] == "撤销"]),
+            0,
+        )
+        self.assertTrue(all(
+            row["reversed_at"] for row in self.db.list_movements(sku="REV-BATCH")
+        ))
 
-    def test_reject_reversal_when_a_later_unselected_movement_exists(self):
-        self.db.record_movement("REV-STALE", "入库", 10, "R-04", "2026-12-24 12:00:00", description="旧记录撤销保护")
-        inbound = self.db.list_movements(sku="REV-STALE")[0]
-        self.db.record_movement("REV-STALE", "出库", 3, "R-04", "2026-12-24 12:01:00")
+    def test_reversing_old_inbound_is_rejected_only_when_it_would_make_stock_negative(self):
+        self.db.record_movement("REV-LOW", "入库", 10, "R-05", "2026-12-24 14:00:00", description="库存不足撤销测试")
+        inbound = next(row for row in self.db.list_movements(sku="REV-LOW") if row["movement_type"] == "入库")
+        self.db.record_movement("REV-LOW", "出库", 9, "R-05", "2026-12-24 14:01:00")
+        before_count = len(self.db.list_movements(sku="REV-LOW"))
 
-        with self.assertRaisesRegex(ValueError, "未选中的业务流水"):
-            self.db.reverse_movements([inbound["id"]], reason="尝试撤销旧入库")
+        with self.assertRaisesRegex(ValueError, "不足以撤销"):
+            self.db.reverse_movements([inbound["id"]], reason="错误入库但库存已用掉")
 
-        self.assertEqual(self.db.get_balance("REV-STALE", "R-04"), 7)
-        source = next(row for row in self.db.list_movements(sku="REV-STALE") if row["id"] == inbound["id"])
+        self.assertEqual(self.db.get_balance("REV-LOW", "R-05"), 1)
+        self.assertEqual(len(self.db.list_movements(sku="REV-LOW")), before_count)
+        source = next(row for row in self.db.list_movements(sku="REV-LOW") if row["id"] == inbound["id"])
         self.assertFalse(source["reversed_at"])
 
-    def test_reverse_inbound_that_moved_stock_restores_previous_location(self):
-        self.db.record_movement("REV-LOC", "入库", 5, "OLD-LOC", "2026-12-24 13:00:00", description="撤销库位迁移")
-        self.db.record_movement("REV-LOC", "入库", 3, "NEW-LOC", "2026-12-24 13:01:00")
-        inbound = next(row for row in self.db.list_movements(sku="REV-LOC") if row["movement_type"] == "入库")
+    def test_batch_reversal_is_atomic_when_one_sku_would_become_negative(self):
+        self.db.record_movement("REV-ATOMIC-A", "入库", 5, "R-A", "2026-12-24 15:00:00", description="原子性测试A")
+        inbound_a = next(row for row in self.db.list_movements(sku="REV-ATOMIC-A") if row["movement_type"] == "入库")
+        self.db.record_movement("REV-ATOMIC-A", "出库", 4, "R-A", "2026-12-24 15:01:00")
+        self.db.record_movement("REV-ATOMIC-B", "入库", 8, "R-B", "2026-12-24 15:02:00", description="原子性测试B")
+        inbound_b = next(row for row in self.db.list_movements(sku="REV-ATOMIC-B") if row["movement_type"] == "入库")
 
-        self.db.reverse_movements([inbound["id"]], reason="误选新库位入库")
-
-        self.assertEqual(self.db.get_preferred_location("REV-LOC"), "OLD-LOC")
-        self.assertEqual(self.db.get_balance("REV-LOC", "OLD-LOC"), 5)
-        self.assertEqual(self.db.get_balance("REV-LOC", "NEW-LOC"), 0)
-
-    def test_batch_reversal_is_atomic_when_one_sku_has_later_unselected_history(self):
-        self.db.record_movement("REV-ATOMIC-A", "入库", 5, "R-A", "2026-12-24 14:00:00", description="原子性测试A")
-        inbound_a = self.db.list_movements(sku="REV-ATOMIC-A")[0]
-        self.db.record_movement("REV-ATOMIC-A", "出库", 1, "R-A", "2026-12-24 14:01:00")
-        self.db.record_movement("REV-ATOMIC-B", "入库", 8, "R-B", "2026-12-24 14:02:00", description="原子性测试B")
-        inbound_b = self.db.list_movements(sku="REV-ATOMIC-B")[0]
-
-        with self.assertRaisesRegex(ValueError, "未选中的业务流水"):
+        with self.assertRaisesRegex(ValueError, "不足以撤销"):
             self.db.reverse_movements([inbound_a["id"], inbound_b["id"]], reason="跨物料批量撤销")
 
-        self.assertEqual(self.db.get_balance("REV-ATOMIC-A", "R-A"), 4)
+        self.assertEqual(self.db.get_balance("REV-ATOMIC-A", "R-A"), 1)
         self.assertEqual(self.db.get_balance("REV-ATOMIC-B", "R-B"), 8)
         a_source = next(row for row in self.db.list_movements(sku="REV-ATOMIC-A") if row["id"] == inbound_a["id"])
         b_source = next(row for row in self.db.list_movements(sku="REV-ATOMIC-B") if row["id"] == inbound_b["id"])
         self.assertFalse(a_source["reversed_at"])
         self.assertFalse(b_source["reversed_at"])
+        self.assertEqual(len([row for row in self.db.list_movements(sku="REV-ATOMIC-B") if row["movement_type"] == "撤销"]), 0)
 
 
 if __name__ == "__main__":
