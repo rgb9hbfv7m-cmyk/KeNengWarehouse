@@ -19,6 +19,9 @@ on:
       - "static/**"
       - "README.md"
       - "CHANGELOG.md"
+      - "tests/**"
+      - "docs/**"
+      - ".github/workflows/tests.yml"
   workflow_dispatch:
 
 permissions:
