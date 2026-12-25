@@ -1,10 +1,10 @@
-name: V3.3.0 Windows preview build
+name: V3.3.1 Windows preview build
 
 on:
   push:
     branches:
       - fix/retain-zero-stock-location-v3.2.2
-      - feature/desktop-movement-reversal-v3.3.0
+      - feature/reversal-in-place-v3.3.1
     paths:
       - ".github/workflows/preview-build.yml"
       - "requirements.txt"
