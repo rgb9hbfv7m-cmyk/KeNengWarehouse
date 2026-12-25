@@ -104,9 +104,6 @@ CREATE TABLE IF NOT EXISTS movements (
 );
 CREATE INDEX IF NOT EXISTS idx_movements_sku_time ON movements(sku, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_movements_time ON movements(occurred_at DESC);
-CREATE INDEX IF NOT EXISTS idx_movements_operation ON movements(operation_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_movements_reversal_of
-    ON movements(reversal_of_id) WHERE reversal_of_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_balances_location ON stock_balances(location);
 """
 
@@ -504,11 +501,22 @@ class WarehouseDB:
                         )
                         conn.execute(
                             "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                            "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at, operation_id) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (actual_sku, desc, spec, "库位调整", old_qty, old_qty, 0.0, old_qty,
                              location, str(occurred_at).strip(), str(operator or "").strip(),
                              f"接收原库位 {current_location} 转入库存", stamp, operation_id),
+                        )
+                    if before_decimal == ZERO_QUANTITY:
+                        # Preserve the previous empty location as part of this
+                        # inbound transaction so a later reversal can restore it.
+                        conn.execute(
+                            "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
+                            "balance_before, balance_after, location, occurred_at, operator, note, created_at, operation_id) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (actual_sku, desc, spec, "库位调整", 0.0, 0.0, 0.0, 0.0,
+                             current_location, str(occurred_at).strip(), str(operator or "").strip(),
+                             f"入库库位变更；原库位无库存，撤销时恢复位置 {current_location}", stamp, operation_id),
                         )
                     conn.execute(
                         "UPDATE stock_balances SET location=?, updated_at=? WHERE sku=?",
@@ -542,8 +550,8 @@ class WarehouseDB:
             )
             conn.execute(
                 "INSERT INTO movements(sku, description_snapshot, specification_snapshot, movement_type, quantity, delta_qty, "
-                "balance_before, balance_after, location, occurred_at, operator, note, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "balance_before, balance_after, location, occurred_at, operator, note, created_at, operation_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (actual_sku, desc, spec, movement_type, float(qty), delta, before, after, location,
                  str(occurred_at).strip(), str(operator or "").strip(), str(note or "").strip(), stamp, operation_id),
             )
