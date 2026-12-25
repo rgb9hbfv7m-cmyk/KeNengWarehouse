@@ -164,15 +164,16 @@ class WarehouseApp(tk.Tk):
             widgets["description"].insert(0, material["description"])
             widgets["specification"].delete(0, tk.END)
             widgets["specification"].insert(0, material.get("specification", ""))
-            locations = self.db.list_locations(sku, only_positive=True)
+            # Inbound also reads the remembered zero-stock location; outbound
+            # remains restricted to locations that currently contain stock.
+            locations = self.db.list_locations(
+                sku, only_positive=(movement_type == "出库")
+            )
             widgets["location"]["values"] = locations
-            if movement_type == "出库":
-                if len(locations) == 1:
-                    widgets["location"].set(locations[0])
-                elif widgets["location"].get() not in locations:
-                    widgets["location"].set("")
-            elif len(locations) == 1 and not widgets["location"].get():
+            if len(locations) == 1:
                 widgets["location"].set(locations[0])
+            elif widgets["location"].get() not in locations:
+                widgets["location"].set("")
             if not quiet:
                 self.status_var.set(f"已识别物料：{sku} - {material['description']}")
         elif movement_type == "入库":
@@ -315,13 +316,16 @@ class WarehouseApp(tk.Tk):
 
     def _build_logs(self):
         top = ttk.Frame(self.logs_tab)
-        top.pack(fill="x", pady=(0, 12))
+        top.pack(fill="x", pady=(0, 8))
         ttk.Label(top, text="出入库日志", font=("Microsoft YaHei UI", 16, "bold")).grid(row=0, column=0, padx=(0, 12))
         ttk.Label(top, text="物料号/名称").grid(row=0, column=1, padx=4)
         self.log_sku = ttk.Entry(top, width=22)
         self.log_sku.grid(row=0, column=2, padx=4)
         ttk.Label(top, text="类型").grid(row=0, column=3, padx=4)
-        self.log_type = ttk.Combobox(top, state="readonly", values=["全部", "入库", "出库", "导入调整", "库位调整"], width=12)
+        self.log_type = ttk.Combobox(
+            top, state="readonly",
+            values=["全部", "入库", "出库", "撤销", "导入调整", "库位调整"], width=12,
+        )
         self.log_type.set("全部")
         self.log_type.grid(row=0, column=4, padx=4)
         ttk.Label(top, text="开始日期").grid(row=0, column=5, padx=4)
@@ -331,13 +335,151 @@ class WarehouseApp(tk.Tk):
         self.log_to = ttk.Entry(top, width=12)
         self.log_to.grid(row=0, column=8, padx=4)
         ttk.Button(top, text="查询", command=self.refresh_logs).grid(row=0, column=9, padx=8)
-        cols = ("id", "time", "type", "sku", "desc", "spec", "location", "qty", "delta", "before", "after", "operator", "note")
-        self.logs_tree = self._make_tree(
-            self.logs_tab, cols,
-            ("ID", "业务时间", "类型", "物料号", "物料名称", "规格型号", "库位", "数量", "库存变化", "变化前", "变化后", "操作人", "备注"),
-            height=21,
+
+        self.log_checked_ids: set[int] = set()
+        actions = ttk.Frame(self.logs_tab)
+        actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(actions, text="全选当前结果", command=self._select_all_log_rows).pack(side="left")
+        ttk.Button(actions, text="清空勾选", command=self._clear_log_selection).pack(side="left", padx=8)
+        ttk.Button(
+            actions, text="撤销勾选记录", style="Primary.TButton",
+            command=self._reverse_selected_movements,
+        ).pack(side="left", padx=(0, 12))
+        self.log_selection_label = ttk.Label(actions, text="已勾选 0 条可撤销记录", style="Sub.TLabel")
+        self.log_selection_label.pack(side="left")
+        ttk.Label(
+            self.logs_tab,
+            text="仅可撤销普通入库/出库。撤销会保留原流水并新增反向流水；若该物料之后还有业务记录，需将连续的后续出入库一并勾选，避免库存错账。",
+            style="Sub.TLabel", wraplength=1120,
+        ).pack(anchor="w", pady=(0, 8))
+
+        cols = ("check", "id", "time", "type", "sku", "desc", "spec", "location",
+                "qty", "delta", "before", "after", "operator", "note", "status")
+        headings = ("选择", "ID", "业务时间", "类型", "物料号", "物料名称", "规格型号",
+                    "库位", "数量", "库存变化", "变化前", "变化后", "操作人", "备注", "状态")
+        self.logs_tree = self._make_tree(self.logs_tab, cols, headings, height=18)
+        self.logs_tree.column("check", width=58, minwidth=58, stretch=False)
+        self.logs_tree.column("id", width=62, minwidth=55, stretch=False)
+        self.logs_tree.column("status", width=82, minwidth=75, stretch=False)
+        self.logs_tree.bind("<Button-1>", self._on_log_checkbox_click, add="+")
+        self.logs_tree.tag_configure("reversed", foreground="#87949B")
+        self.logs_tree.tag_configure("reversal", foreground="#176B87")
+
+    def _on_log_checkbox_click(self, event):
+        if self.logs_tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.logs_tree.identify_column(event.x) != "#1":
+            return
+        item_id = self.logs_tree.identify_row(event.y)
+        if not item_id:
+            return "break"
+        values = self.logs_tree.item(item_id, "values")
+        if len(values) < 15:
+            return "break"
+        movement_id = int(values[1])
+        movement_type = str(values[3])
+        status = str(values[-1])
+        if movement_type not in ("入库", "出库") or status != "正常":
+            return "break"
+        if movement_id in self.log_checked_ids:
+            self.log_checked_ids.remove(movement_id)
+            checked = "☐"
+        else:
+            self.log_checked_ids.add(movement_id)
+            checked = "☑"
+        self.logs_tree.set(item_id, "check", checked)
+        self._update_log_selection_label()
+        return "break"
+
+    def _update_log_selection_label(self):
+        count = len(self.log_checked_ids)
+        if hasattr(self, "log_selection_label"):
+            self.log_selection_label.configure(text=f"已勾选 {count} 条可撤销记录")
+
+    def _select_all_log_rows(self):
+        self.log_checked_ids.clear()
+        for item_id in self.logs_tree.get_children():
+            values = self.logs_tree.item(item_id, "values")
+            if len(values) >= 15 and values[3] in ("入库", "出库") and values[-1] == "正常":
+                movement_id = int(values[1])
+                self.log_checked_ids.add(movement_id)
+                self.logs_tree.set(item_id, "check", "☑")
+            else:
+                self.logs_tree.set(item_id, "check", "—")
+        self._update_log_selection_label()
+
+    def _clear_log_selection(self):
+        self.log_checked_ids.clear()
+        for item_id in self.logs_tree.get_children():
+            values = self.logs_tree.item(item_id, "values")
+            if len(values) >= 15:
+                check = "☐" if values[3] in ("入库", "出库") and values[-1] == "正常" else "—"
+                self.logs_tree.set(item_id, "check", check)
+        self._update_log_selection_label()
+
+    def _reverse_selected_movements(self):
+        movement_ids = sorted(self.log_checked_ids)
+        if not movement_ids:
+            messagebox.showwarning("未选择记录", "请先勾选需要撤销的入库/出库记录。")
+            return
+
+        summaries = []
+        selected_set = set(movement_ids)
+        for item_id in self.logs_tree.get_children():
+            values = self.logs_tree.item(item_id, "values")
+            if len(values) >= 15 and int(values[1]) in selected_set:
+                summaries.append(
+                    f"#{values[1]}  {values[3]}  {values[4]}  {values[5]}  {values[8]}"
+                )
+        preview = "\n".join(summaries[:12])
+        if len(summaries) > 12:
+            preview += f"\n……另有 {len(summaries) - 12} 条"
+        if not preview:
+            preview = "选中记录已不在当前列表中，请重新查询后再操作。"
+            messagebox.showwarning("记录不可见", preview)
+            return
+
+        reason = simpledialog.askstring(
+            "填写撤销原因", "请输入撤销原因（必填）：", parent=self,
+            initialvalue="误入库/误出库",
         )
-        ttk.Label(self.logs_tab, text="库存变化为正数表示增加，负数表示减少；导入调整记录来自 Excel 数量累加，库位调整记录来自位置迁移。", style="Sub.TLabel").pack(anchor="w", pady=(8, 0))
+        if reason is None:
+            return
+        reason = reason.strip()
+        if not reason:
+            messagebox.showwarning("缺少撤销原因", "撤销原因不能为空。")
+            return
+
+        confirm_text = (
+            f"即将撤销 {len(movement_ids)} 条出入库记录：\n\n{preview}\n\n"
+            "程序会自动恢复对应库存；原始记录不会物理删除，而是标记为“已撤销”，"
+            "同时新增反向流水以保留审计轨迹。\n\n是否继续？"
+        )
+        if not messagebox.askyesno("确认批量撤销", confirm_text, parent=self):
+            return
+
+        try:
+            result = self.db.reverse_movements(
+                movement_ids, operator="电脑端", reason=reason,
+            )
+            self.log_checked_ids.clear()
+            self.refresh_all()
+            messagebox.showinfo(
+                "撤销完成",
+                f"已撤销 {result['selected_count']} 条原始出入库记录，"
+                f"恢复涉及 {result['sku_count']} 种物料的库存。\n"
+                "原始流水已保留，反向流水已写入日志。",
+                parent=self,
+            )
+            self.status_var.set(
+                f"撤销完成：{result['selected_count']} 条记录，原因：{reason}"
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "撤销失败",
+                f"本次撤销未生效，库存和记录均未修改。\n\n{exc}",
+                parent=self,
+            )
 
     def _build_excel(self):
         ttk.Label(self.excel_tab, text="Excel 数据交换", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w", pady=(0, 6))
@@ -375,8 +517,14 @@ class WarehouseApp(tk.Tk):
         for col, heading in zip(columns, headings):
             tree.heading(col, text=heading)
             width = 110
-            if col in ("desc", "note", "spec"):
+            if col == "check":
+                width = 58
+            elif col in ("desc", "note", "spec"):
                 width = 190
+            elif col == "status":
+                width = 82
+            elif col == "id":
+                width = 62
             elif col in ("time", "occurred_at", "created", "updated"):
                 width = 155
             tree.column(col, width=width, minwidth=70, anchor="center")
@@ -466,18 +614,42 @@ class WarehouseApp(tk.Tk):
     def refresh_logs(self):
         if not hasattr(self, "logs_tree"):
             return
+        self.log_checked_ids.clear()
         rows = self.db.list_movements(
             sku=self.log_sku.get(), movement_type=self.log_type.get(),
             date_from=self.log_from.get(), date_to=self.log_to.get(),
         )
         self._clear_tree(self.logs_tree)
         for r in rows:
-            self.logs_tree.insert("", "end", values=(
-                r["id"], r["occurred_at"], r["movement_type"], r["sku"], r["description_snapshot"],
-                r.get("specification_snapshot", ""), r["location"], format_quantity(r["quantity"]), self._movement_display_qty(r),
-                format_quantity(r["balance_before"]), format_quantity(r["balance_after"]),
-                r["operator"], r["note"],
-            ))
+            reversed_at = str(r.get("reversed_at") or "").strip()
+            is_reversal = r["movement_type"] == "撤销"
+            if reversed_at:
+                status = "已撤销"
+                check = "—"
+                tags = ("reversed",)
+            elif is_reversal:
+                status = "冲销流水"
+                check = "—"
+                tags = ("reversal",)
+            elif r["movement_type"] in ("入库", "出库"):
+                status = "正常"
+                check = "☐"
+                tags = ()
+            else:
+                status = "不可撤销"
+                check = "—"
+                tags = ()
+            self.logs_tree.insert(
+                "", "end", iid=f"movement-{r['id']}", tags=tags,
+                values=(
+                    check, r["id"], r["occurred_at"], r["movement_type"], r["sku"],
+                    r["description_snapshot"], r.get("specification_snapshot", ""),
+                    r["location"], format_quantity(r["quantity"]), self._movement_display_qty(r),
+                    format_quantity(r["balance_before"]), format_quantity(r["balance_after"]),
+                    r["operator"], r["note"], status,
+                ),
+            )
+        self._update_log_selection_label()
 
     def _download_template(self):
         path = filedialog.asksaveasfilename(

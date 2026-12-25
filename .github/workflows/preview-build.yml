@@ -1,0 +1,80 @@
+name: V3.3.0 Windows preview build
+
+on:
+  push:
+    branches:
+      - fix/retain-zero-stock-location-v3.2.2
+      - feature/desktop-movement-reversal-v3.3.0
+    paths:
+      - ".github/workflows/preview-build.yml"
+      - "requirements.txt"
+      - "warehouse_build.spec"
+      - "mobile_launcher.py"
+      - "mobile_server.py"
+      - "app.py"
+      - "db.py"
+      - "excel_io.py"
+      - "mobile_lookup.py"
+      - "templates/**"
+      - "static/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "tests/**"
+      - "docs/**"
+      - ".github/workflows/tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Install project and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.10,<7" pytest
+
+      - name: Run automated tests
+        run: python -m pytest -q
+
+      - name: Build Windows x64 application
+        run: python -m PyInstaller --noconfirm --clean --distpath build/dist --workpath build/work warehouse_build.spec
+
+      - name: Package portable application
+        shell: pwsh
+        run: |
+          $project = $env:GITHUB_WORKSPACE
+          $release = Join-Path $project "release"
+          $portable = Join-Path $release "KeNengWarehouse_V3.3.0_Portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item (Join-Path $project "build/dist/KeNengWarehouse/*") $portable -Recurse -Force
+          Copy-Item (Join-Path $project "README.md") (Join-Path $portable "README_Usage.md") -Force
+          Copy-Item (Join-Path $project "CHANGELOG.md") (Join-Path $portable "CHANGELOG.md") -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $portable "data"), (Join-Path $portable "logs") | Out-Null
+          if (!(Test-Path (Join-Path $portable "KeNengWarehouse.exe"))) { throw "EXE missing from PyInstaller output." }
+          if (!(Test-Path (Join-Path $portable "_internal"))) { throw "PyInstaller _internal directory missing." }
+          $archive = Join-Path $release "KeNengWarehouse_V3.3.0_Windows_x64.zip"
+          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath $archive -Force
+          Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File (Join-Path $release "SHA256.txt")
+          "Built file: $archive"
+
+      - name: Upload portable EXE package
+        uses: actions/upload-artifact@v4
+        with:
+          name: KeNengWarehouse_V3.3.0_Windows_x64
+          path: |
+            release/KeNengWarehouse_V3.3.0_Windows_x64.zip
+            release/SHA256.txt
+          if-no-files-found: error
+          retention-days: 14
