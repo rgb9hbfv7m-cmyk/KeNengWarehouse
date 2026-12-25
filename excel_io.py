@@ -30,12 +30,12 @@ def make_template(path: str | Path) -> None:
     _format_sheet(ws)
     guide = wb.create_sheet("导入说明")
     guide.append(["字段", "说明"])
-    guide.append(["物料号", "必填；同一物料号可以出现在多个库位，但同一物料号+库位不能重复。"])
+    guide.append(["物料号", "必填；每个物料号在导入文件中只能出现一次，系统按物料号唯一识别物料。"])
     guide.append(["物料名称", "必填；若物料号已存在，会更新物料名称。旧版模板中的“描述”列也兼容。"])
     guide.append(["规格型号", "选填；用于记录物料规格、型号或订货型号。"])
-    guide.append(["数量", "必填；非负数；表示本次导入增加的数量，会与当前库存累加。填写 0 表示数量不变，可只更新库位；若该库位没有库存，不会创建 0.00 的当前库存行。"])
-    guide.append(["库位", "必填；同一物料号可列出多个当前库位。对于本次文件中出现的物料号，文件列出的库位为最新清单；未列出的旧库位会被替换，其现存库存转移到该物料第一条导入库位。数量为 0 也会更新库位，不会清零库存；无实际库存的旧库位不会留下 0.00 的余额行。"])
-    guide.append(["库位更新规则", "仅更新本次 Excel 中出现的物料号；导入清单中的库位覆盖该物料当前库位。原库位库存会整体迁移到该物料第一条导入库位，库存总量不减少。若导入多条新库位，原有库存转入 Excel 中该物料的第一条记录；各行数量再分别累加到对应库位。历史出入库流水保留。"])
+    guide.append(["数量", "必填；非负数；表示本次导入增加的数量，会与当前库存累加。填写 0 表示数量不变，可只更新库位；库存为 0 的物料及其当前库位仍会保留。"])
+    guide.append(["库位", "必填；每个物料号只能设置一个当前库位。导入的新库位会覆盖原当前库位，原有库存整体迁移到新库位；即使数量为 0，也会保存物料和当前库位，便于以后再次入库。"])
+    guide.append(["库位更新规则", "仅更新本次 Excel 中出现的物料号；一个物料号只能有一条导入记录和一个当前库位。若库位变化，原有库存会整体迁移到新库位，库存总量不减少。其他物料不受影响，历史出入库流水保留。"])
     guide.append(["注意", "导入数量采用累加模式：导入 5.00 表示增加 5.00，导入 0.00 表示数量不变。库位迁移生成“库位调整”流水，新增数量生成“导入调整”流水。导入前请备份数据库。"] )
     _format_sheet(guide)
     wb.save(path)
@@ -69,6 +69,7 @@ def import_snapshot(path: str | Path, db: WarehouseDB) -> tuple[int, int]:
 
     parsed = []
     seen = set()
+    locations_by_sku = {}
     for excel_row, row in enumerate(rows, start=2):
         if not row or all(v is None or str(v).strip() == "" for v in row):
             continue
@@ -86,9 +87,13 @@ def import_snapshot(path: str | Path, db: WarehouseDB) -> tuple[int, int]:
                 raise ValueError("数量必须为非负数")
             if not sku or not name or not location:
                 raise ValueError("物料号、物料名称、库位不能为空")
-            key = (sku, location)
+            normalized_sku = sku.casefold()
+            previous_location = locations_by_sku.setdefault(normalized_sku, location)
+            if previous_location.casefold() != location.casefold():
+                raise ValueError(f"同一物料只能设置一个当前库位：{sku}（{previous_location} / {location}）")
+            key = normalized_sku
             if key in seen:
-                raise ValueError(f"物料号+库位重复：{sku} / {location}")
+                raise ValueError(f"同一物料在导入文件中只能出现一次：{sku}")
             seen.add(key)
             if spec_idx is None:
                 parsed.append((sku, name, location, qty))

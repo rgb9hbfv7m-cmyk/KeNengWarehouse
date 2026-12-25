@@ -1,5 +1,5 @@
-name: Windows release - KeNengWarehouse V3.2.1
-# V3.2.1 release trigger refresh
+name: Windows release - KeNengWarehouse V3.2.2
+# V3.2.2 release trigger refresh
 
 on:
   push:
@@ -109,36 +109,36 @@ jobs:
           if (!(Test-Path (Join-Path $portable 'KeNengWarehouse.exe'))) { throw 'EXE missing from PyInstaller output.' }
           if (!(Test-Path (Join-Path $portable '_internal'))) { throw 'PyInstaller _internal directory missing.' }
           Copy-Item (Join-Path $portable 'KeNengWarehouse.exe') (Join-Path $release 'KeNengWarehouse.exe') -Force
-          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.2.1.zip') -Force
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_Windows_Portable_V3.2.2.zip') -Force
 
           if (Test-Path $sourceStage) { Remove-Item $sourceStage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $sourceStage | Out-Null
           Get-ChildItem -Path $project -Force | Where-Object { $_.Name -notin @('.git', 'release', 'build', '.pytest_cache', '__pycache__', '.bundle', '_build_src', 'source_bundle.zip') } | ForEach-Object {
             Copy-Item $_.FullName $sourceStage -Recurse -Force
           }
-          Compress-Archive -Path (Join-Path $sourceStage '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_V3.2.1_Source.zip') -Force
+          Compress-Archive -Path (Join-Path $sourceStage '*') -DestinationPath (Join-Path $release 'KeNengWarehouse_V3.2.2_Source.zip') -Force
 
       - name: Create GitHub Release and upload all assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.2.1
+          tag_name: v3.2.2
           target_commitish: main
-          name: 科能仓库管理系统 V3.2.1
+          name: 科能仓库管理系统 V3.2.2
           body: |
-            ## 科能仓库管理系统 V3.2.1
+            ## 科能仓库管理系统 V3.2.2
 
             本次版本重点：清理零库存旧库位记录。完全出库时删除当前库存余额行；首次升级时清理旧数据库中的零库存余额行；手机端、电脑端只显示实际有库存的库位；Excel/手机零数量位置更新只保留历史推荐库位，不创建空库存行。历史出入库流水及正数库存保留。V3.2.0 的两位小数精度规则继续有效。
 
             ### 下载说明
-            - **KeNengWarehouse_Windows_Portable_V3.2.1.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
+            - **KeNengWarehouse_Windows_Portable_V3.2.2.zip**：推荐下载。解压后运行 KeNengWarehouse.exe，无需单独安装 Python。升级时保留 data 文件夹。
             - **KeNengWarehouse.exe**：此版本采用 PyInstaller onedir，运行时必须与 ZIP 内的 _internal 文件夹配套，不能只下载 EXE 单独运行。
-            - **KeNengWarehouse_V3.2.1_Source.zip**：完整整理源码，含 README、CHANGELOG、构建脚本和测试。
+            - **KeNengWarehouse_V3.2.2_Source.zip**：完整整理源码，含 README、CHANGELOG、构建脚本和测试。
 
             ### 构建验证
             本发行版由 GitHub Windows x64 Runner 使用 Python 3.12 构建，并在发布前执行自动化测试。
           files: |
-            release/KeNengWarehouse_V3.2.1_Source.zip
-            release/KeNengWarehouse_Windows_Portable_V3.2.1.zip
+            release/KeNengWarehouse_V3.2.2_Source.zip
+            release/KeNengWarehouse_Windows_Portable_V3.2.2.zip
             release/KeNengWarehouse.exe
           fail_on_unmatched_files: true
           draft: false

@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 from openpyxl import Workbook
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -54,36 +55,39 @@ def test_import_quantity_is_added_to_existing_balance(tmp_path):
     assert db.get_balance("MAT-1", "A-01") == 8
 
 
-def test_multi_location_import_preserves_total_and_adds_quantities(tmp_path):
+def test_inbound_and_import_enforce_one_current_location_and_preserve_total(tmp_path):
     db = WarehouseDB(tmp_path / "warehouse.db")
     db.record_movement("MAT-1", "入库", 5, "A-01", "2026-12-04 08:00:00", description="物料1")
     db.record_movement("MAT-1", "入库", 4, "A-02", "2026-12-04 08:01:00")
     db.record_movement("MAT-1", "入库", 6, "B-01", "2026-12-04 08:02:00")
     db.record_movement("MAT-2", "入库", 7, "C-01", "2026-12-04 08:03:00", description="物料2")
 
-    xlsx = tmp_path / "multi_location.xlsx"
-    _write_import(xlsx, [
-        ["MAT-1", "物料1", "", 2, "B-01"],
-        ["MAT-1", "物料1", "", 3, "B-02"],
-    ])
+    xlsx = tmp_path / "single_location.xlsx"
+    _write_import(xlsx, [["MAT-1", "物料1", "", 5, "B-02"]])
     import_snapshot(xlsx, db)
 
     rows = [r for r in db.list_inventory() if r["sku"] == "MAT-1"]
-    assert {(r["location"], r["quantity"]) for r in rows} == {("B-01", 17), ("B-02", 3)}
-    assert sum(r["quantity"] for r in rows) == 20  # old 15 + imported 5
+    assert [(r["location"], r["quantity"]) for r in rows] == [("B-02", 20)]
+    assert db.get_balance("MAT-1", "A-01") == 0
+    assert db.get_balance("MAT-1", "A-02") == 0
+    assert db.get_balance("MAT-1", "B-01") == 0
     assert db.get_balance("MAT-2", "C-01") == 7
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM stock_balances WHERE sku=?", ("MAT-1",)).fetchone()[0] == 1
 
 
-def test_zero_quantity_on_new_material_records_location_hint_without_empty_balance(tmp_path):
+def test_zero_quantity_on_new_material_records_location_hint_and_zero_inventory_row(tmp_path):
     from mobile_lookup import lookup_material_payload
 
     db = WarehouseDB(tmp_path / "warehouse.db")
     xlsx = tmp_path / "new_zero.xlsx"
     _write_import(xlsx, [["NEW-01", "新物料", "型号X", 0, "R-01"]])
     import_snapshot(xlsx, db)
+
     rows = [r for r in db.list_inventory() if r["sku"] == "NEW-01"]
-    assert rows == []
+    assert [(r["location"], r["quantity"]) for r in rows] == [("R-01", 0.0)]
     assert db.list_locations("NEW-01") == []
+    assert db.list_locations("NEW-01", only_positive=False) == ["R-01"]
     payload = lookup_material_payload(db, "NEW-01")
     assert payload["locations"] == []
     assert payload["total"] == 0
@@ -98,24 +102,16 @@ def test_import_invalid_data_is_atomic(tmp_path):
         ["MAT-1", "物料1", "", 0, "B-01"],
         ["MAT-1", "物料1", "", -1, "C-01"],
     ])
-    try:
+    with pytest.raises(ValueError):
         import_snapshot(xlsx, db)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("invalid import must fail")
     assert db.get_balance("MAT-1", "A-01") == 5
     assert db.get_balance("MAT-1", "B-01") == 0
+    assert db.list_locations("MAT-1", only_positive=False) == ["A-01"]
 
-def test_import_overwrites_old_location_metadata_and_purges_old_zero_rows(tmp_path):
+
+def test_import_overwrites_previous_location_without_creating_duplicate_zero_rows(tmp_path):
     db = WarehouseDB(tmp_path / "warehouse.db")
     db.record_movement("MAT-OVERWRITE", "入库", 10, "OLD-STOCK", "2026-12-04 08:00:00", description="覆盖库位")
-    # Simulate a stale zero row left by a previous release.
-    with db.connect() as conn:
-        conn.execute(
-            "INSERT INTO stock_balances(sku, location, quantity, updated_at) VALUES(?,?,?,?)",
-            ("MAT-OVERWRITE", "OLD-EMPTY", 0, "2026-12-04 08:00:00"),
-        )
 
     xlsx = tmp_path / "overwrite.xlsx"
     _write_import(xlsx, [["MAT-OVERWRITE", "覆盖库位", "", 0, "NEW-LOCATION"]])
@@ -124,6 +120,9 @@ def test_import_overwrites_old_location_metadata_and_purges_old_zero_rows(tmp_pa
     rows = [r for r in db.list_inventory() if r["sku"] == "MAT-OVERWRITE"]
     assert [(r["location"], r["quantity"]) for r in rows] == [("NEW-LOCATION", 10)]
     assert db.get_balance("MAT-OVERWRITE", "OLD-STOCK") == 0
-    assert db.get_balance("MAT-OVERWRITE", "OLD-EMPTY") == 0
     assert db.list_locations("MAT-OVERWRITE") == ["NEW-LOCATION"]
-
+    assert db.list_locations("MAT-OVERWRITE", only_positive=False) == ["NEW-LOCATION"]
+    with db.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM stock_balances WHERE sku=?", ("MAT-OVERWRITE",)
+        ).fetchone()[0] == 1
