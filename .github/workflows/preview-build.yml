@@ -56,7 +56,7 @@ jobs:
         run: |
           $project = $env:GITHUB_WORKSPACE
           $release = Join-Path $project "release"
-          $portable = Join-Path $release "KeNengWarehouse_V3.3.0_Portable"
+          $portable = Join-Path $release "KeNengWarehouse_V3.3.1_Portable"
           New-Item -ItemType Directory -Force -Path $portable | Out-Null
           Copy-Item (Join-Path $project "build/dist/KeNengWarehouse/*") $portable -Recurse -Force
           Copy-Item (Join-Path $project "README.md") (Join-Path $portable "README_Usage.md") -Force
@@ -64,7 +64,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $portable "data"), (Join-Path $portable "logs") | Out-Null
           if (!(Test-Path (Join-Path $portable "KeNengWarehouse.exe"))) { throw "EXE missing from PyInstaller output." }
           if (!(Test-Path (Join-Path $portable "_internal"))) { throw "PyInstaller _internal directory missing." }
-          $archive = Join-Path $release "KeNengWarehouse_V3.3.0_Windows_x64.zip"
+          $archive = Join-Path $release "KeNengWarehouse_V3.3.1_Windows_x64.zip"
           Compress-Archive -Path (Join-Path $portable "*") -DestinationPath $archive -Force
           Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File (Join-Path $release "SHA256.txt")
           "Built file: $archive"
@@ -72,9 +72,9 @@ jobs:
       - name: Upload portable EXE package
         uses: actions/upload-artifact@v4
         with:
-          name: KeNengWarehouse_V3.3.0_Windows_x64
+          name: KeNengWarehouse_V3.3.1_Windows_x64
           path: |
-            release/KeNengWarehouse_V3.3.0_Windows_x64.zip
+            release/KeNengWarehouse_V3.3.1_Windows_x64.zip
             release/SHA256.txt
           if-no-files-found: error
           retention-days: 14
