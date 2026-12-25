@@ -3,6 +3,7 @@ name: V3.3.1 Windows preview build
 on:
   push:
     branches:
+      - main
       - fix/retain-zero-stock-location-v3.2.2
       - feature/reversal-in-place-v3.3.1
     paths:
