@@ -349,7 +349,7 @@ class WarehouseApp(tk.Tk):
         self.log_selection_label.pack(side="left")
         ttk.Label(
             self.logs_tab,
-            text="仅可撤销普通入库/出库。撤销会保留原流水并新增反向流水；若该物料之后还有业务记录，需将连续的后续出入库一并勾选，避免库存错账。",
+            text="仅可撤销普通入库/出库。可勾选任意历史记录；撤销后原行标记为“已撤销”，直接回退当前库存数量，不新增流水行。若撤销入库会导致当前库存为负数，系统会拒绝本次操作。",
             style="Sub.TLabel", wraplength=1120,
         ).pack(anchor="w", pady=(0, 8))
 
@@ -452,8 +452,8 @@ class WarehouseApp(tk.Tk):
 
         confirm_text = (
             f"即将撤销 {len(movement_ids)} 条出入库记录：\n\n{preview}\n\n"
-            "程序会自动恢复对应库存；原始记录不会物理删除，而是标记为“已撤销”，"
-            "同时新增反向流水以保留审计轨迹。\n\n是否继续？"
+            "程序会按所选记录的数量变化反向调整当前库存；原始行保留并标记为“已撤销”，"
+            "撤销时间、操作人和原因写入原记录，不会新增任何流水行。\n\n是否继续？"
         )
         if not messagebox.askyesno("确认批量撤销", confirm_text, parent=self):
             return
@@ -467,8 +467,8 @@ class WarehouseApp(tk.Tk):
             messagebox.showinfo(
                 "撤销完成",
                 f"已撤销 {result['selected_count']} 条原始出入库记录，"
-                f"恢复涉及 {result['sku_count']} 种物料的库存。\n"
-                "原始流水已保留，反向流水已写入日志。",
+                f"已回退涉及 {result['sku_count']} 种物料的当前库存数量。\n"
+                "原记录已标记为“已撤销”，没有新增流水行。",
                 parent=self,
             )
             self.status_var.set(
@@ -639,6 +639,10 @@ class WarehouseApp(tk.Tk):
                 status = "不可撤销"
                 check = "—"
                 tags = ()
+            display_note = str(r.get("note") or "")
+            reversal_reason = str(r.get("reversal_reason") or "").strip()
+            if reversed_at and reversal_reason:
+                display_note = (display_note + "；" if display_note else "") + f"撤销原因：{reversal_reason}"
             self.logs_tree.insert(
                 "", "end", iid=f"movement-{r['id']}", tags=tags,
                 values=(
@@ -646,7 +650,7 @@ class WarehouseApp(tk.Tk):
                     r["description_snapshot"], r.get("specification_snapshot", ""),
                     r["location"], format_quantity(r["quantity"]), self._movement_display_qty(r),
                     format_quantity(r["balance_before"]), format_quantity(r["balance_after"]),
-                    r["operator"], r["note"], status,
+                    r["operator"], display_note, status,
                 ),
             )
         self._update_log_selection_label()
