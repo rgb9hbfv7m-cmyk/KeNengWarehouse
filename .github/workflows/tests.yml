@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - fix/retain-zero-stock-location-v3.2.2
+      - feature/desktop-movement-reversal-v3.3.0
   pull_request:
     branches:
       - main
