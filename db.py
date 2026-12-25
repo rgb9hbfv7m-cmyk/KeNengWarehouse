@@ -16,7 +16,7 @@ from typing import Any, Iterable
 QUANTITY_CENT = Decimal("0.01")
 ZERO_QUANTITY = Decimal("0.00")
 QUANTITY_SCHEMA_VERSION = 2
-STOCK_SCHEMA_VERSION = 3
+STOCK_SCHEMA_VERSION = 4
 
 
 def quantity_decimal(value: Any) -> Decimal:
