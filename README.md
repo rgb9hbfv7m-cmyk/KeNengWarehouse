@@ -54,7 +54,7 @@ Windows 电脑端管理 + Android / iPhone 局域网扫码。项目采用 Python
 
 1. 将源码解压到英文路径，例如 `D:\KeNengWarehouse`。
 2. 双击 `build_windows_release.bat`。脚本自动创建 `.build_venv`、安装 requirements 和 PyInstaller，并使用 `warehouse_build.spec` 打包。
-3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.2.2.zip`。
+3. 输出目录：`release\KeNengWarehouse_Portable\`；压缩包：`release\KeNengWarehouse_Windows_Portable_V3.3.1.zip`。
 4. 发行采用 PyInstaller onedir：`KeNengWarehouse.exe` 必须与 `_internal` 文件夹一起分发，不能只复制 EXE。
 
 ## 日常使用与升级
