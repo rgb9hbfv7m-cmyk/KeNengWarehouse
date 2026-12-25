@@ -131,7 +131,7 @@ def export_workbook(path: str | Path, db: WarehouseDB) -> None:
     _format_sheet(materials)
 
     logs = wb.create_sheet("出入库日志")
-    logs.append(["记录ID", "业务类型", "物料号", "物料名称", "规格型号", "库位", "数量", "库存变化", "变化前库存", "变化后库存", "业务时间", "操作人", "备注"])
+    logs.append(["记录ID", "业务类型", "物料号", "物料名称", "规格型号", "库位", "数量", "库存变化", "变化前库存", "变化后库存", "业务时间", "操作人", "备注", "是否撤销", "撤销时间", "撤销人", "撤销原因"])
     for row in db.list_movements(limit=100000):
         logs.append([
             row["id"], row["movement_type"], _safe_excel_text(row["sku"]),
@@ -139,6 +139,9 @@ def export_workbook(path: str | Path, db: WarehouseDB) -> None:
             _safe_excel_text(row["location"]), row["quantity"], row["delta_qty"],
             row["balance_before"], row["balance_after"], row["occurred_at"],
             _safe_excel_text(row["operator"]), _safe_excel_text(row["note"]),
+            "是" if str(row.get("reversed_at") or "").strip() else "否",
+            _safe_excel_text(row.get("reversed_at", "")), _safe_excel_text(row.get("reversed_by", "")),
+            _safe_excel_text(row.get("reversal_reason", "")),
         ])
     _format_sheet(logs)
     wb.save(path)
